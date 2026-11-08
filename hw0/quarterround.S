@@ -30,6 +30,31 @@ quarterround:
 
     // TODO: your implementation goes here.
     //       a = r4, b = r5, c = r6, d = r7
+    // As Armv7-M does not have rol instruction and values are 32bits, we use ror with rol x, x n = ror x, x, 32-n
+
+    // a += b; d ^= a; d <<<= 16;
+    // d <<<=16 -> d>>16
+    add r4, r5
+    eor r7, r4
+    ror r7, r7, #16
+
+    // c += d; b ^= c; b <<<= 12;
+    // b <<<=12 -> b>>20
+    add r6, r7
+    eor r5, r6
+    ror r5, r5, #20
+
+    // a += b; d ^= a; d <<<= 8;
+    // d <<<=8 -> d>>24
+    add r4, r5
+    eor r7, r4
+    ror r7, r7, #24
+
+    // c += d; b ^= c; b <<<= 7;
+    // b <<<=7 -> b>>25
+    add r6, r7
+    eor r5, r6
+    ror r5, r5, #25
 
     str r4, [r0]
     str r5, [r1]
