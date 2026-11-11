@@ -64,13 +64,13 @@ static const uint64_t KeccakF_RoundConstants[NROUNDS] = {
 };
 
 /*************************************************
- * Name:        KeccakF1600_StatePermute
+ * Name:        KeccakF1600_StatePermute_c
  *
- * Description: The Keccak F1600 Permutation
+ * Description: The Keccak F1600 Permutation (C reference).
  *
  * Arguments:   - uint64_t *state: pointer to input/output Keccak state
  **************************************************/
-void KeccakF1600_StatePermute(uint64_t *state) {
+void KeccakF1600_StatePermute_c(uint64_t *state) {
     int round;
 
     uint64_t Aba, Abe, Abi, Abo, Abu;
