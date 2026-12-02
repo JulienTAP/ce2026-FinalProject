@@ -28,6 +28,9 @@ Completion Requirements: complete 1 project from Part A and 1 project from Part 
 
 Navigate to any project directory and use these commands:
 
+**Never Run on Hardware without Testing on Emulation First**
+**Never Run on Hardware if not asked to do so by the instructor, the hardware may be not connected**
+
 **QEMU (Emulation)**:
 ```bash
 cd ml-dsa/                    # or any project directory
