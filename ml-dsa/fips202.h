@@ -19,6 +19,8 @@ typedef struct {
 #define KeccakF_RoundConstants FIPS202_NAMESPACE(KeccakF_RoundConstants)
 extern const uint64_t KeccakF_RoundConstants[];
 
+void KeccakF1600_StatePermute(uint64_t state[25]);
+
 #define shake128_init FIPS202_NAMESPACE(shake128_init)
 void shake128_init(keccak_state *state);
 #define shake128_absorb FIPS202_NAMESPACE(shake128_absorb)

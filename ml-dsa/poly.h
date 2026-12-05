@@ -10,6 +10,8 @@ typedef struct {
 
 #define poly_reduce DILITHIUM_NAMESPACE(poly_reduce)
 void poly_reduce(poly *a);
+#define poly_reduce_c DILITHIUM_NAMESPACE(poly_reduce_c)
+void poly_reduce_c(poly *a);
 #define poly_caddq DILITHIUM_NAMESPACE(poly_caddq)
 void poly_caddq(poly *a);
 
@@ -26,6 +28,10 @@ void poly_ntt(poly *a);
 void poly_invntt_tomont(poly *a);
 #define poly_pointwise_montgomery DILITHIUM_NAMESPACE(poly_pointwise_montgomery)
 void poly_pointwise_montgomery(poly *c, const poly *a, const poly *b);
+#define poly_pointwise_montgomery_c DILITHIUM_NAMESPACE(poly_pointwise_montgomery_c)
+void poly_pointwise_montgomery_c(poly *c, const poly *a, const poly *b);
+#define poly_pointwise_acc_montgomery DILITHIUM_NAMESPACE(poly_pointwise_acc_montgomery)
+void poly_pointwise_acc_montgomery(poly *c, const poly *a, const poly *b);
 
 #define poly_power2round DILITHIUM_NAMESPACE(poly_power2round)
 void poly_power2round(poly *a1, poly *a0, const poly *a);

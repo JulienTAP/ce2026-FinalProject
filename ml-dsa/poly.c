@@ -18,14 +18,14 @@ extern uint64_t *tred, *tadd, *tmul, *tround, *tsample, *tpack;
 #endif
 
 /*************************************************
-* Name:        poly_reduce
+* Name:        poly_reduce_c
 *
 * Description: Inplace reduction of all coefficients of polynomial to
 *              representative in [-6283008,6283008].
 *
 * Arguments:   - poly *a: pointer to input/output polynomial
 **************************************************/
-void poly_reduce(poly *a) {
+void poly_reduce_c(poly *a) {
   unsigned int i;
   DBENCH_START();
 
@@ -145,7 +145,7 @@ void poly_invntt_tomont(poly *a) {
 }
 
 /*************************************************
-* Name:        poly_pointwise_montgomery
+* Name:        poly_pointwise_montgomery_c
 *
 * Description: Pointwise multiplication of polynomials in NTT domain
 *              representation and multiplication of resulting polynomial
@@ -155,7 +155,7 @@ void poly_invntt_tomont(poly *a) {
 *              - const poly *a: pointer to first input polynomial
 *              - const poly *b: pointer to second input polynomial
 **************************************************/
-void poly_pointwise_montgomery(poly *c, const poly *a, const poly *b) {
+void poly_pointwise_montgomery_c(poly *c, const poly *a, const poly *b) {
   unsigned int i;
   DBENCH_START();
 
@@ -269,27 +269,22 @@ void poly_use_hint(poly *b, const poly *a, const poly *h) {
 int poly_chknorm(const poly *a, int32_t B) {
   unsigned int i;
   int32_t t;
+  uint32_t fail = 0;
   DBENCH_START();
 
   if(B > (Q-1)/8)
     return 1;
 
-  /* It is ok to leak which coefficient violates the bound since
-     the probability for each coefficient is independent of secret
-     data but we must not leak the sign of the centralized representative. */
+  /* Constant-time norm check across all coefficients without early return. */
   for(i = 0; i < N; ++i) {
     /* Absolute value */
     t = a->coeffs[i] >> 31;
     t = a->coeffs[i] - (t & 2*a->coeffs[i]);
-
-    if(t >= B) {
-      DBENCH_STOP(*tsample);
-      return 1;
-    }
+    fail |= (uint32_t)(B - 1 - t) >> 31;
   }
 
   DBENCH_STOP(*tsample);
-  return 0;
+  return (int)fail;
 }
 
 /*************************************************

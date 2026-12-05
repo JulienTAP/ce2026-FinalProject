@@ -39,14 +39,14 @@ static const int32_t zetas[N] = {
 };
 
 /*************************************************
-* Name:        ntt
+* Name:        ntt_c
 *
 * Description: Forward NTT, in-place. No modular reduction is performed after
 *              additions or subtractions. Output vector is in bitreversed order.
 *
 * Arguments:   - uint32_t p[N]: input/output coefficient array
 **************************************************/
-void ntt(int32_t a[N]) {
+void ntt_c(int32_t a[N]) {
   unsigned int len, start, j, k;
   int32_t zeta, t;
 
@@ -64,7 +64,7 @@ void ntt(int32_t a[N]) {
 }
 
 /*************************************************
-* Name:        invntt_tomont
+* Name:        invntt_tomont_c
 *
 * Description: Inverse NTT and multiplication by Montgomery factor 2^32.
 *              In-place. No modular reductions after additions or
@@ -74,7 +74,7 @@ void ntt(int32_t a[N]) {
 *
 * Arguments:   - uint32_t p[N]: input/output coefficient array
 **************************************************/
-void invntt_tomont(int32_t a[N]) {
+void invntt_tomont_c(int32_t a[N]) {
   unsigned int start, len, j, k;
   int32_t t, zeta;
   const int32_t f = 41978; // mont^2/256

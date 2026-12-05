@@ -6,6 +6,8 @@
 #include "randombytes.h"
 #include "sign.h"
 #include "params.h"
+#include "ntt.h"
+#include "reduce.h"
 
 #include "testvectors.inc"
 
@@ -317,6 +319,232 @@ static void run_stack(void)
     hal_send_str("Stack measurements completed!\n");
 }
 
+static uint32_t diff_prng_state = 0xCE2026D5u;
+static uint32_t diff_prng(void)
+{
+    diff_prng_state ^= diff_prng_state << 13;
+    diff_prng_state ^= diff_prng_state >> 17;
+    diff_prng_state ^= diff_prng_state << 5;
+    return diff_prng_state;
+}
+
+static int32_t diff_rand_range(int32_t bound)
+{
+    uint32_t r = diff_prng();
+    return (int32_t)(r % (uint32_t)(2 * bound - 1)) - (bound - 1);
+}
+
+static int test_asm_differential(void)
+{
+    poly a_ref, a_asm, b_in, c_ref, c_asm;
+    char outstr[128];
+    int trial, idx;
+
+    hal_send_str("\n=== Test 6: ASM vs C Differential Tests ===\n");
+
+    for(trial = 0; trial < 16; trial++) {
+        for(idx = 0; idx < N; idx++) {
+            a_ref.coeffs[idx] = a_asm.coeffs[idx] = diff_rand_range(Q);
+        }
+        ntt_c(a_ref.coeffs);
+        ntt(a_asm.coeffs);
+        for(idx = 0; idx < N; idx++) {
+            if(a_ref.coeffs[idx] != a_asm.coeffs[idx]) {
+                sprintf(outstr, "ntt mismatch trial %d idx %d\n", trial, idx);
+                hal_send_str(outstr);
+                return -1;
+            }
+        }
+
+        for(idx = 0; idx < N; idx++) {
+            a_ref.coeffs[idx] = a_asm.coeffs[idx] = diff_rand_range(Q);
+        }
+        invntt_tomont_c(a_ref.coeffs);
+        invntt_tomont(a_asm.coeffs);
+        for(idx = 0; idx < N; idx++) {
+            if(a_ref.coeffs[idx] != a_asm.coeffs[idx]) {
+                sprintf(outstr, "invntt_tomont mismatch trial %d idx %d\n", trial, idx);
+                hal_send_str(outstr);
+                return -1;
+            }
+        }
+
+        for(idx = 0; idx < N; idx++) {
+            a_ref.coeffs[idx] = a_asm.coeffs[idx] = diff_rand_range(9 * Q);
+            b_in.coeffs[idx] = diff_rand_range(Q);
+            c_ref.coeffs[idx] = c_asm.coeffs[idx] = diff_rand_range(4 * Q);
+        }
+        poly_pointwise_montgomery_c(&c_ref, &a_ref, &b_in);
+        poly_pointwise_montgomery(&c_asm, &a_asm, &b_in);
+        for(idx = 0; idx < N; idx++) {
+            if(c_ref.coeffs[idx] != c_asm.coeffs[idx]) {
+                sprintf(outstr, "pointwise mismatch trial %d idx %d\n", trial, idx);
+                hal_send_str(outstr);
+                return -1;
+            }
+        }
+
+        /* In-place c == a check */
+        poly_pointwise_montgomery(&a_asm, &a_asm, &b_in);
+        for(idx = 0; idx < N; idx++) {
+            if(c_ref.coeffs[idx] != a_asm.coeffs[idx]) {
+                sprintf(outstr, "pointwise inplace mismatch trial %d idx %d\n", trial, idx);
+                hal_send_str(outstr);
+                return -1;
+            }
+        }
+
+        /* Accumulate check */
+        for(idx = 0; idx < N; idx++) {
+            a_ref.coeffs[idx] = diff_rand_range(9 * Q);
+            b_in.coeffs[idx] = diff_rand_range(Q);
+            c_ref.coeffs[idx] = c_asm.coeffs[idx] = diff_rand_range(4 * Q);
+            c_ref.coeffs[idx] += montgomery_reduce((int64_t)a_ref.coeffs[idx] * b_in.coeffs[idx]);
+        }
+        poly_pointwise_acc_montgomery(&c_asm, &a_ref, &b_in);
+        for(idx = 0; idx < N; idx++) {
+            if(c_ref.coeffs[idx] != c_asm.coeffs[idx]) {
+                sprintf(outstr, "pointwise_acc mismatch trial %d idx %d\n", trial, idx);
+                hal_send_str(outstr);
+                return -1;
+            }
+        }
+
+        /* poly_reduce check across full valid range */
+        for(idx = 0; idx < N; idx++) {
+            int32_t v = diff_rand_range(2100000000);
+            a_ref.coeffs[idx] = v;
+            a_asm.coeffs[idx] = v;
+        }
+        poly_reduce_c(&a_ref);
+        poly_reduce(&a_asm);
+        for(idx = 0; idx < N; idx++) {
+            if(a_ref.coeffs[idx] != a_asm.coeffs[idx]) {
+                sprintf(outstr, "poly_reduce mismatch trial %d idx %d\n", trial, idx);
+                hal_send_str(outstr);
+                return -1;
+            }
+        }
+    }
+
+    hal_send_str("✓ All ASM polynomial functions match C reference (16 trials)\n");
+    return 0;
+}
+
+static void run_asm_speed_compare(void)
+{
+    poly a, b, c;
+    uint64_t cycles;
+    char cycles_str[64];
+    int idx;
+
+    hal_send_str("\n=== Benchmarks: ASM vs C Reference ===\n");
+    for(idx = 0; idx < N; idx++) {
+        a.coeffs[idx] = idx % Q;
+        b.coeffs[idx] = (idx * 7) % Q;
+    }
+
+    cycles = hal_get_time();
+    ntt_c(a.coeffs);
+    cycles = hal_get_time() - cycles;
+    hal_send_str("cycles for ntt (C ref): ");
+#ifdef MPS2_AN386
+    (void)cycles;
+    sprintf(cycles_str, "[cycle counts not meaningful in qemu emulation]\n");
+#else
+    sprintf(cycles_str, "%llu\n", cycles);
+#endif
+    hal_send_str(cycles_str);
+
+    cycles = hal_get_time();
+    ntt(a.coeffs);
+    cycles = hal_get_time() - cycles;
+    hal_send_str("cycles for ntt (ASM): ");
+#ifdef MPS2_AN386
+    (void)cycles;
+    sprintf(cycles_str, "[cycle counts not meaningful in qemu emulation]\n");
+#else
+    sprintf(cycles_str, "%llu\n", cycles);
+#endif
+    hal_send_str(cycles_str);
+
+    for(idx = 0; idx < N; idx++)
+        a.coeffs[idx] = idx % Q;
+    cycles = hal_get_time();
+    invntt_tomont_c(a.coeffs);
+    cycles = hal_get_time() - cycles;
+    hal_send_str("cycles for invntt_tomont (C ref): ");
+#ifdef MPS2_AN386
+    (void)cycles;
+    sprintf(cycles_str, "[cycle counts not meaningful in qemu emulation]\n");
+#else
+    sprintf(cycles_str, "%llu\n", cycles);
+#endif
+    hal_send_str(cycles_str);
+
+    for(idx = 0; idx < N; idx++)
+        a.coeffs[idx] = idx % Q;
+    cycles = hal_get_time();
+    invntt_tomont(a.coeffs);
+    cycles = hal_get_time() - cycles;
+    hal_send_str("cycles for invntt_tomont (ASM): ");
+#ifdef MPS2_AN386
+    (void)cycles;
+    sprintf(cycles_str, "[cycle counts not meaningful in qemu emulation]\n");
+#else
+    sprintf(cycles_str, "%llu\n", cycles);
+#endif
+    hal_send_str(cycles_str);
+
+    cycles = hal_get_time();
+    poly_pointwise_montgomery_c(&c, &a, &b);
+    cycles = hal_get_time() - cycles;
+    hal_send_str("cycles for poly_pointwise_montgomery (C ref): ");
+#ifdef MPS2_AN386
+    (void)cycles;
+    sprintf(cycles_str, "[cycle counts not meaningful in qemu emulation]\n");
+#else
+    sprintf(cycles_str, "%llu\n", cycles);
+#endif
+    hal_send_str(cycles_str);
+
+    cycles = hal_get_time();
+    poly_pointwise_montgomery(&c, &a, &b);
+    cycles = hal_get_time() - cycles;
+    hal_send_str("cycles for poly_pointwise_montgomery (ASM): ");
+#ifdef MPS2_AN386
+    (void)cycles;
+    sprintf(cycles_str, "[cycle counts not meaningful in qemu emulation]\n");
+#else
+    sprintf(cycles_str, "%llu\n", cycles);
+#endif
+    hal_send_str(cycles_str);
+
+    cycles = hal_get_time();
+    poly_reduce_c(&c);
+    cycles = hal_get_time() - cycles;
+    hal_send_str("cycles for poly_reduce (C ref): ");
+#ifdef MPS2_AN386
+    (void)cycles;
+    sprintf(cycles_str, "[cycle counts not meaningful in qemu emulation]\n");
+#else
+    sprintf(cycles_str, "%llu\n", cycles);
+#endif
+    hal_send_str(cycles_str);
+
+    cycles = hal_get_time();
+    poly_reduce(&c);
+    cycles = hal_get_time() - cycles;
+    hal_send_str("cycles for poly_reduce (ASM): ");
+#ifdef MPS2_AN386
+    (void)cycles;
+    sprintf(cycles_str, "[cycle counts not meaningful in qemu emulation]\n");
+#else
+    sprintf(cycles_str, "%llu\n", cycles);
+#endif
+    hal_send_str(cycles_str);
+}
+
 int main(void)
 {
     hal_setup(CLOCK_BENCHMARK);
@@ -358,6 +586,12 @@ int main(void)
 
     run_speed();
     run_stack();
+
+    if(test_asm_differential() != 0) {
+        hal_send_str("\n*** TEST FAILED ***\n");
+        return -1;
+    }
+    run_asm_speed_compare();
 
     hal_send_str("\n*** ALL GOOD ***\n");
     return 0;
