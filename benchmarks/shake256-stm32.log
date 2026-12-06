@@ -1,0 +1,49 @@
+
+=== Test 1: SHAKE256 Test Vector ===
+
+✓ SHAKE256 test vector PASSED
+
+
+=== Benchmarks ===
+
+cycles for SHAKE256: 
+278818
+
+cycles for KeccakF1600: 
+18164
+
+Benchmarks completed!
+
+
+=== Stack Usage Measurements ===
+
+Measuring SHAKE256 stack usage...
+
+stack usage for SHAKE256: 912 bytes
+Measuring KeccakF1600 stack usage...
+
+stack usage for KeccakF1600: 296 bytes
+Stack measurements completed!
+
+
+=== Test 2: Keccak asm vs C reference ===
+
+✓ Keccak asm matches C reference (25 trials)
+
+
+=== Benchmarks: C reference vs assembly (1024 calls, loop overhead excluded) ===
+
+empty loop x1024: 
+4148
+
+C reference perm x1024:    
+40377585
+
+assembly perm x1024:       
+37055826
+
+Comparison benchmarks completed!
+
+
+*** ALL GOOD ***
+

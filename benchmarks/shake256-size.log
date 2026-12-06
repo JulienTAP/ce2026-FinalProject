@@ -1,0 +1,6 @@
+=== Code Size Analysis ===
+   text	   data	    bss	    dec	    hex	filename
+   2519	      4	      0	   2523	    9db	obj/test.c.o
+   4572	      0	      0	   4572	   11dc	obj/shake256.c.o
+   2332	      0	      0	   2332	    91c	obj/keccakf1600.S.o
+   9423	      4	      0	   9427	   24d3	(TOTALS)
