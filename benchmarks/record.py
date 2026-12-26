@@ -49,28 +49,41 @@ def capture_stm32(bin_path: Path, port: str, baud: int, timeout: int) -> str:
     subprocess.run(
         ["st-flash", "write", str(bin_path), "0x8000000"], check=True
     )
-    ser = serial.Serial(port, baud, timeout=0.5)
-    ser.reset_input_buffer()
-    subprocess.run(["st-flash", "reset"], check=True, capture_output=True)
 
     buf = ""
-    t0 = time.time()
-    while time.time() - t0 < timeout:
-        data = ser.read(4096)
-        if data:
-            chunk = data.decode("utf-8", errors="replace")
-            buf += chunk
-            sys.stdout.write(chunk)
-            sys.stdout.flush()
-            if "*** ALL GOOD ***" in buf or "*** TEST FAILED ***" in buf:
-                time.sleep(0.3)
-                extra = ser.read(4096)
-                if extra:
-                    chunk = extra.decode("utf-8", errors="replace")
-                    buf += chunk
-                    sys.stdout.write(chunk)
-                break
-    ser.close()
+    for attempt in range(2):
+        ser = serial.Serial(port, baud, timeout=0.5)
+        ser.reset_input_buffer()
+        time.sleep(0.1)
+        subprocess.run(["st-flash", "reset"], check=True, capture_output=True)
+
+        buf = ""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            data = ser.read(4096)
+            if data:
+                chunk = data.decode("utf-8", errors="replace")
+                buf += chunk
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+                if "*** ALL GOOD ***" in buf or "*** TEST FAILED ***" in buf:
+                    time.sleep(0.3)
+                    extra = ser.read(4096)
+                    if extra:
+                        chunk = extra.decode("utf-8", errors="replace")
+                        buf += chunk
+                        sys.stdout.write(chunk)
+                    break
+        ser.close()
+        if "*** ALL GOOD ***" in buf or "*** TEST FAILED ***" in buf:
+            break
+        if attempt == 0:
+            print("\n[WARN] Retrying reset/capture on serial port...", file=sys.stderr)
+
+    # Strip leading reset glitch characters before the first header line if present
+    idx = buf.find("=== ")
+    if 0 < idx < 32:
+        buf = buf[idx:]
     if "*** ALL GOOD ***" not in buf:
         print("\n[WARN] '*** ALL GOOD ***' not seen in serial output.", file=sys.stderr)
     return buf
@@ -96,7 +109,11 @@ def run_project(project: str, run_dir: Path, platform: str, port: str, baud: int
         (run_dir / f"{project}-qemu.log").write_text(run_out, encoding="utf-8")
     else:
         print(f"=== Flashing & capturing {project} on STM32 ({port} @ {baud}) ===")
-        bin_path = proj_dir / "bin" / "stm32f407.bin"
+        candidates = [
+            proj_dir / "bin" / "stm32f4discovery.bin",
+            proj_dir / "bin" / "stm32f407.bin",
+        ]
+        bin_path = next((p for p in candidates if p.exists()), candidates[0])
         run_out = capture_stm32(bin_path, port, baud, timeout)
         (run_dir / f"{project}-stm32.log").write_text(run_out, encoding="utf-8")
 
@@ -288,6 +305,7 @@ def generate_summary() -> None:
             )
 
     if shake_rows:
+        base_sh = shake_rows[0][1]
         lines += [
             "",
             "## Part A — SHAKE256 (Cycles, Stack & Code Size)",
@@ -295,11 +313,12 @@ def generate_summary() -> None:
             "| Run | `KeccakF1600` (C → ASM) | `SHAKE256` (1 KiB) | `keccakf1600.S.o` | Stack (Perm / XOF) |",
             "|---|---:|---:|---:|---:|",
         ]
-        for tag, sh, sz in shake_rows:
+        for idx, (tag, sh, sz) in enumerate(shake_rows):
+            ref = base_sh if idx > 0 else {}
             lines.append(
                 f"| `{tag}` "
-                f"| {fmt_int(sh.get('keccak_c_avg'))} → **{fmt_int(sh.get('keccak_asm_avg'))}** ({fmt_speedup(sh.get('keccak_c_avg'), sh.get('keccak_asm_avg'))}) "
-                f"| {fmt_int(sh.get('shake_cyc'))} "
+                f"| {fmt_int(sh.get('keccak_c_avg'))} → **{fmt_int(sh.get('keccak_asm_avg'))}** ({fmt_speedup(sh.get('keccak_c_avg'), sh.get('keccak_asm_avg'))}){fmt_delta(sh.get('keccak_asm_avg'), ref.get('keccak_asm_avg'))} "
+                f"| {fmt_int(sh.get('shake_cyc'))}{fmt_delta(sh.get('shake_cyc'), ref.get('shake_cyc'))} "
                 f"| {fmt_int(sz.get('keccak_text'))} B "
                 f"| {fmt_int(sh.get('keccak_stk'))} B / {fmt_int(sh.get('shake_stk'))} B |"
             )

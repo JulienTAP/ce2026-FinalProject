@@ -15,38 +15,6 @@
 #define NROUNDS 24
 #define ROL(a, offset) (((a) << (offset)) ^ ((a) >> (64 - (offset))))
 
-/*************************************************
- * Name:        load64
- *
- * Description: Load 8 bytes into uint64_t in little-endian order
- *
- * Arguments:   - const uint8_t *x: pointer to input byte array
- *
- * Returns the loaded 64-bit unsigned integer
- **************************************************/
-static uint64_t load64(const uint8_t *x) {
-    uint64_t r = 0;
-    for (size_t i = 0; i < 8; ++i) {
-        r |= (uint64_t)x[i] << 8 * i;
-    }
-
-    return r;
-}
-
-/*************************************************
- * Name:        store64
- *
- * Description: Store a 64-bit integer to a byte array in little-endian order
- *
- * Arguments:   - uint8_t *x: pointer to the output byte array
- *              - uint64_t u: input 64-bit unsigned integer
- **************************************************/
-static void store64(uint8_t *x, uint64_t u) {
-    for (size_t i = 0; i < 8; ++i) {
-        x[i] = (uint8_t) (u >> 8 * i);
-    }
-}
-
 /* Keccak round constants */
 static const uint64_t KeccakF_RoundConstants[NROUNDS] = {
     0x0000000000000001ULL, 0x0000000000008082ULL,
@@ -349,19 +317,16 @@ void KeccakF1600_StatePermute_c(uint64_t *state) {
 static void keccak_absorb(uint64_t *s, uint32_t r, const uint8_t *m,
                           size_t mlen, uint8_t p) {
     size_t i;
-    uint8_t t[200];
+    uint8_t t[SHAKE256_RATE];
 
-    /* Zero state */
+    /* Zero state (all-zeros in canonical == all-zeros in bit-interleaved IR) */
     for (i = 0; i < 25; ++i) {
         s[i] = 0;
     }
 
     while (mlen >= r) {
-        for (i = 0; i < r / 8; ++i) {
-            s[i] ^= load64(m + 8 * i);
-        }
-
-        KeccakF1600_StatePermute(s);
+        keccak_absorb_lanes_ir(s, m, r >> 3);
+        KeccakF1600_StatePermute_ir(s);
         mlen -= r;
         m += r;
     }
@@ -372,11 +337,9 @@ static void keccak_absorb(uint64_t *s, uint32_t r, const uint8_t *m,
     for (i = 0; i < mlen; ++i) {
         t[i] = m[i];
     }
-    t[i] = p;
+    t[mlen] = p;
     t[r - 1] |= 128;
-    for (i = 0; i < r / 8; ++i) {
-        s[i] ^= load64(t + 8 * i);
-    }
+    keccak_absorb_lanes_ir(s, t, r >> 3);
 }
 
 /*************************************************
@@ -395,10 +358,8 @@ static void keccak_absorb(uint64_t *s, uint32_t r, const uint8_t *m,
 static void keccak_squeezeblocks(uint8_t *h, size_t nblocks,
                                  uint64_t *s, uint32_t r) {
     while (nblocks > 0) {
-        KeccakF1600_StatePermute(s);
-        for (size_t i = 0; i < (r >> 3); i++) {
-            store64(h + 8 * i, s[i]);
-        }
+        KeccakF1600_StatePermute_ir(s);
+        keccak_squeeze_lanes_ir(h, s, r >> 3);
         h += r;
         nblocks--;
     }
@@ -449,7 +410,6 @@ void shake256_squeezeblocks(uint8_t *output, size_t nblocks, uint64_t state[25])
 void shake256(uint8_t *output, size_t outlen,
               const uint8_t *input, size_t inlen) {
     size_t nblocks = outlen / SHAKE256_RATE;
-    uint8_t t[SHAKE256_RATE];
     uint64_t s[25];
 
     shake256_absorb(s, input, inlen);
@@ -459,7 +419,9 @@ void shake256(uint8_t *output, size_t outlen,
     outlen -= nblocks * SHAKE256_RATE;
 
     if (outlen) {
-        shake256_squeezeblocks(t, 1, s);
+        uint8_t t[SHAKE256_RATE];
+        KeccakF1600_StatePermute_ir(s);
+        keccak_squeeze_lanes_ir(t, s, (outlen + 7) >> 3);
         for (size_t i = 0; i < outlen; ++i) {
             output[i] = t[i];
         }
