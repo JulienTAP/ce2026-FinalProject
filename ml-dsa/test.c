@@ -545,6 +545,37 @@ static void run_asm_speed_compare(void)
     hal_send_str(cycles_str);
 }
 
+static void run_deterministic_sign_bench(void)
+{
+#ifndef MPS2_AN386
+    uint8_t pk[CRYPTO_PUBLICKEYBYTES];
+    uint8_t sk[CRYPTO_SECRETKEYBYTES];
+    uint8_t sig[CRYPTO_BYTES];
+    uint8_t seed[SEEDBYTES];
+    uint8_t msg[53];
+    uint8_t rnd[RNDBYTES];
+    uint8_t ctx[1] = {0};
+    size_t siglen;
+    uint64_t total = 0, t0;
+    char out[64];
+    int k;
+
+    for(k = 0; k < SEEDBYTES; k++) seed[k] = (uint8_t)(0x42 + k);
+    for(k = 0; k < 53; k++) msg[k] = (uint8_t)(k * 3);
+    crypto_sign_keypair_internal(pk, sk, seed);
+
+    for(k = 0; k < 10; k++) {
+        memset(rnd, (uint8_t)(0x10 + k), RNDBYTES);
+        t0 = hal_get_time();
+        crypto_sign_signature_internal(sig, &siglen, msg, 53, ctx, 0, rnd, sk);
+        total += hal_get_time() - t0;
+    }
+    hal_send_str("cycles for sign deterministic avg10: ");
+    sprintf(out, "%llu\n", total / 10);
+    hal_send_str(out);
+#endif
+}
+
 int main(void)
 {
     hal_setup(CLOCK_BENCHMARK);
@@ -592,6 +623,7 @@ int main(void)
         return -1;
     }
     run_asm_speed_compare();
+    run_deterministic_sign_bench();
 
     hal_send_str("\n*** ALL GOOD ***\n");
     return 0;

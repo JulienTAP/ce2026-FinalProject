@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include "params.h"
+#include "fips202.h"
 
 typedef struct {
   int32_t coeffs[N];
@@ -79,7 +80,76 @@ void polyz_pack(uint8_t *r, const poly *a);
 #define polyz_unpack DILITHIUM_NAMESPACE(polyz_unpack)
 void polyz_unpack(poly *r, const uint8_t *a);
 
+#define polyz_unpack_add DILITHIUM_NAMESPACE(polyz_unpack_add)
+void polyz_unpack_add(poly *r, const uint8_t *a);
+
 #define polyw1_pack DILITHIUM_NAMESPACE(polyw1_pack)
 void polyw1_pack(uint8_t *r, const poly *a);
+
+/* Streaming / low-stack polynomial primitives */
+#define poly_uniform_pointwise_acc_montgomery \
+        DILITHIUM_NAMESPACE(poly_uniform_pointwise_acc_montgomery)
+void poly_uniform_pointwise_acc_montgomery(poly *acc,
+                                           const poly *v,
+                                           const uint8_t rho[SEEDBYTES],
+                                           uint16_t nonce,
+                                           keccak_state *st,
+                                           int init);
+
+#define poly_uniform_eta_stream DILITHIUM_NAMESPACE(poly_uniform_eta_stream)
+void poly_uniform_eta_stream(poly *a,
+                             const uint8_t seed[CRHBYTES],
+                             uint16_t nonce,
+                             keccak_state *st);
+
+#define poly_uniform_gamma1_stream DILITHIUM_NAMESPACE(poly_uniform_gamma1_stream)
+void poly_uniform_gamma1_stream(poly *a,
+                                const uint8_t seed[CRHBYTES],
+                                uint16_t nonce,
+                                keccak_state *st);
+
+#define poly_uniform_gamma1_add_stream DILITHIUM_NAMESPACE(poly_uniform_gamma1_add_stream)
+void poly_uniform_gamma1_add_stream(poly *a,
+                                    const uint8_t seed[CRHBYTES],
+                                    uint16_t nonce,
+                                    keccak_state *st);
+
+#define poly_challenge_stream DILITHIUM_NAMESPACE(poly_challenge_stream)
+void poly_challenge_stream(poly *c,
+                           const uint8_t seed[CTILDEBYTES],
+                           keccak_state *st);
+
+#define poly_challenge_compact DILITHIUM_NAMESPACE(poly_challenge_compact)
+void poly_challenge_compact(uint8_t pos_arr[TAU],
+                            uint64_t *neg_mask,
+                            const uint8_t seed[CTILDEBYTES],
+                            keccak_state *st,
+                            poly *scratch);
+
+#define poly_sub_sparse_mul DILITHIUM_NAMESPACE(poly_sub_sparse_mul)
+void poly_sub_sparse_mul(poly *acc,
+                         const poly *t1_shifted,
+                         const uint8_t pos_arr[TAU],
+                         uint64_t neg_mask);
+
+#define poly_decompose_pack_w1 DILITHIUM_NAMESPACE(poly_decompose_pack_w1)
+void poly_decompose_pack_w1(uint8_t w1_row[POLYW1_PACKEDBYTES], const poly *w);
+
+#define poly_decompose_pack_w0_w1 DILITHIUM_NAMESPACE(poly_decompose_pack_w0_w1)
+void poly_decompose_pack_w0_w1(uint8_t w0_packed[POLYZ_PACKEDBYTES],
+                               uint8_t w1_row[POLYW1_PACKEDBYTES],
+                               const poly *w);
+
+#define poly_w0_sub_reduce_chknorm_repack \
+        DILITHIUM_NAMESPACE(poly_w0_sub_reduce_chknorm_repack)
+int poly_w0_sub_reduce_chknorm_repack(uint8_t w0_packed[POLYZ_PACKEDBYTES],
+                                      const poly *cs2,
+                                      int32_t bound);
+
+#define poly_make_hint_w0_packed DILITHIUM_NAMESPACE(poly_make_hint_w0_packed)
+unsigned int poly_make_hint_w0_packed(uint8_t h_bits_row[N / 8],
+                                      const uint8_t w0_packed[POLYZ_PACKEDBYTES],
+                                      const uint8_t w1_row[POLYW1_PACKEDBYTES],
+                                      const poly *ct0);
 
 #endif

@@ -166,6 +166,7 @@ def parse_mldsa_log(path: Path) -> dict[str, int | bool | None]:
         "ok": "*** ALL GOOD ***" in t,
         "kp_cyc": _rx_int(t, r"cycles for keypair generation:\s*\n\s*(\d+)"),
         "sign_cyc": _rx_int(t, r"cycles for signature generation:\s*\n\s*(\d+)"),
+        "sign_det10": _rx_int(t, r"cycles for sign deterministic avg10:\s*\n?\s*(\d+)"),
         "ver_cyc": _rx_int(t, r"cycles for signature verification:\s*\n\s*(\d+)"),
         "kp_stk": _rx_int(t, r"stack usage for keypair generation:\s*(\d+)\s*bytes"),
         "sign_stk": _rx_int(t, r"stack usage for signature generation:\s*(\d+)\s*bytes"),
@@ -268,19 +269,22 @@ def generate_summary() -> None:
 
     if mldsa_rows:
         base_ml = mldsa_rows[0][1]
+        base_det10 = next((ml.get("sign_det10") for _t, ml, _s in mldsa_rows if ml.get("sign_det10")), None)
         lines += [
             "",
             "## Part B — ML-DSA-65 End-to-End (Cycles, Stack & Code Size)",
             "",
-            "| Run | `keypair` cyc. | `sign` cyc. | `verify` cyc. | `keypair` stack | `sign` stack | `verify` stack | Impl `.text` | `.bss` |",
-            "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            "| Run | `keypair` cyc. | `sign` cyc. | `sign` (det×10) | `verify` cyc. | `keypair` stack | `sign` stack | `verify` stack | Impl `.text` | `.bss` |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
         ]
         for idx, (tag, ml, sz) in enumerate(mldsa_rows):
             ref = base_ml if idx > 0 else {}
+            det10_ref = base_det10 if (ml.get("sign_det10") and ml.get("sign_det10") != base_det10) else None
             lines.append(
                 f"| `{tag}` "
                 f"| {fmt_int(ml.get('kp_cyc'))}{fmt_delta(ml.get('kp_cyc'), ref.get('kp_cyc'))} "
                 f"| {fmt_int(ml.get('sign_cyc'))}{fmt_delta(ml.get('sign_cyc'), ref.get('sign_cyc'))} "
+                f"| {fmt_int(ml.get('sign_det10'))}{fmt_delta(ml.get('sign_det10'), det10_ref)} "
                 f"| {fmt_int(ml.get('ver_cyc'))}{fmt_delta(ml.get('ver_cyc'), ref.get('ver_cyc'))} "
                 f"| {fmt_int(ml.get('kp_stk'))} B{fmt_delta(ml.get('kp_stk'), ref.get('kp_stk'))} "
                 f"| {fmt_int(ml.get('sign_stk'))} B{fmt_delta(ml.get('sign_stk'), ref.get('sign_stk'))} "
