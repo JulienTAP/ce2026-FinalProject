@@ -141,17 +141,14 @@ int crypto_sign_signature_internal(uint8_t *sig,
     poly p0;
     poly p1;
     keccak_state st;
+    uint8_t w0_all[K][POLYW0_PACKEDBYTES];
+    uint8_t w1_all[K][POLYW1_PACKEDBYTES];
     union {
-      struct {
-        keccak_state state_c;
-        uint32_t buf42[SHAKE128_RATE / 4];
-      } p1;
-      uint8_t w0_packed[POLYZ_PACKEDBYTES];
+      uint32_t buf42[SHAKE128_RATE / 4];
+      uint8_t h_bits[K * (N / 8)];
     } u;
     uint8_t mu[CRHBYTES];
     uint8_t rhoprime[CRHBYTES];
-    uint8_t w1_row[POLYW1_PACKEDBYTES];
-    uint8_t h_bits[K * (N / 8)];
   } ws;
   unsigned int i, j, k, n;
   uint16_t nonce = 0;
@@ -185,10 +182,8 @@ int crypto_sign_signature_internal(uint8_t *sig,
 rej:
   y_nonce = nonce++;
 
-  /* Phase 1: sample y[0..L-1] ONCE (cached packed in sig_z, 0 B extra stack)
-   * and stream w = Ay row-by-row to compute challenge c_tilde into sig[0..CTILDEBYTES-1] */
-  shake256_init(&ws.u.p1.state_c);
-  shake256_absorb(&ws.u.p1.state_c, ws.mu, CRHBYTES);
+  /* Phase 1 (single pass over A*y): sample y[0..L-1] ONCE (cached packed in sig_z),
+   * stream w_i = (Ay)_i, and pack compact 19-bit w0_all[i] + 4-bit w1_all[i] */
   for(i = 0; i < K; ++i) {
     for(j = 0; j < L; ++j) {
       if(i == 0) {
@@ -201,18 +196,23 @@ rej:
       poly_ntt(&ws.p1);
       poly_uniform_pointwise_acc_montgomery(&ws.p0, &ws.p1, rho,
                                             (uint16_t)((i << 8) + j),
-                                            &ws.st, ws.u.p1.buf42, j == 0);
+                                            &ws.st, ws.u.buf42, j == 0);
     }
     poly_reduce(&ws.p0);
     poly_invntt_tomont(&ws.p0);
     poly_caddq(&ws.p0);
-    poly_decompose_pack_w1(ws.w1_row, &ws.p0);
-    shake256_absorb(&ws.u.p1.state_c, ws.w1_row, POLYW1_PACKEDBYTES);
+    poly_decompose_pack_w0_w1(ws.w0_all[i], ws.w1_all[i], &ws.p0);
   }
-  shake256_finalize(&ws.u.p1.state_c);
-  shake256_squeeze(sig, CTILDEBYTES, &ws.u.p1.state_c);
 
-  /* Phase 2: check z = y + c*s1 infinity norm (leaving y cached in sig_z for Phase 3) */
+  /* Compute challenge c_tilde = H(mu || w1_all) using ws.st (zero extra keccak_state) */
+  shake256_init(&ws.st);
+  shake256_absorb(&ws.st, ws.mu, CRHBYTES);
+  shake256_absorb(&ws.st, ws.w1_all[0], K * POLYW1_PACKEDBYTES);
+  shake256_finalize(&ws.st);
+  shake256_squeeze(sig, CTILDEBYTES, &ws.st);
+
+  /* Phase 2: compute c_hat = NTT(c) ONCE into ws.p0 (reused across Phase 2 & Phase 3!),
+   * compute z = y + c*s1, check norm across all L rows, and pack z in-place into sig_z */
   poly_challenge_stream(&ws.p0, sig, &ws.st);
   poly_ntt(&ws.p0);
   fail = 0;
@@ -224,62 +224,40 @@ rej:
     polyz_unpack_add(&ws.p1, sig_z + j*POLYZ_PACKEDBYTES);
     poly_reduce(&ws.p1);
     fail |= (unsigned int)poly_chknorm(&ws.p1, GAMMA1 - BETA);
+    polyz_pack(sig_z + j*POLYZ_PACKEDBYTES, &ws.p1);
   }
   if(fail)
     goto rej;
 
-  /* Phase 3: recompute w_i from cached y in sig_z, check w0 - c*s2 and c*t0, build hints */
-  memset(ws.h_bits, 0, sizeof(ws.h_bits));
-  n = 0;
+  /* Phase 3a: check r0 = w0 - c*s2 across all K rows (ws.p0 still holds c_hat!) */
+  fail = 0;
   for(i = 0; i < K; ++i) {
-    for(j = 0; j < L; ++j) {
-      polyz_unpack(&ws.p1, sig_z + j*POLYZ_PACKEDBYTES);
-      poly_ntt(&ws.p1);
-      poly_uniform_pointwise_acc_montgomery(&ws.p0, &ws.p1, rho,
-                                            (uint16_t)((i << 8) + j),
-                                            &ws.st, ws.u.p1.buf42, j == 0);
-    }
-    poly_reduce(&ws.p0);
-    poly_invntt_tomont(&ws.p0);
-    poly_caddq(&ws.p0);
-    poly_decompose_pack_w0_w1(ws.u.w0_packed, ws.w1_row, &ws.p0);
-
-    poly_challenge_stream(&ws.p0, sig, &ws.st);
-    poly_ntt(&ws.p0);
-
     polyeta_unpack(&ws.p1, sk_s2 + i*POLYETA_PACKEDBYTES);
     poly_ntt(&ws.p1);
     poly_pointwise_montgomery(&ws.p1, &ws.p0, &ws.p1);
     poly_invntt_tomont(&ws.p1);
-    if(poly_w0_sub_reduce_chknorm_repack(ws.u.w0_packed, &ws.p1, GAMMA2 - BETA))
-      goto rej;
+    fail |= (unsigned int)poly_w0_sub_reduce_chknorm_repack(ws.w0_all[i], &ws.p1,
+                                                            GAMMA2 - BETA);
+  }
+  if(fail)
+    goto rej;
 
+  /* Phase 3b: check c*t0 and build branchless 192 B hint bitmap across all K rows */
+  memset(ws.u.h_bits, 0, sizeof(ws.u.h_bits));
+  fail = 0;
+  n = 0;
+  for(i = 0; i < K; ++i) {
     polyt0_unpack(&ws.p1, sk_t0 + i*POLYT0_PACKEDBYTES);
     poly_ntt(&ws.p1);
     poly_pointwise_montgomery(&ws.p1, &ws.p0, &ws.p1);
     poly_invntt_tomont(&ws.p1);
     poly_reduce(&ws.p1);
-    if(poly_chknorm(&ws.p1, GAMMA2))
-      goto rej;
-
-    n += poly_make_hint_w0_packed(&ws.h_bits[i * (N / 8)],
-                                  ws.u.w0_packed, ws.w1_row, &ws.p1);
+    fail |= (unsigned int)poly_chknorm(&ws.p1, GAMMA2);
+    n += poly_make_hint_w0_packed(&ws.u.h_bits[i * (N / 8)],
+                                  ws.w0_all[i], ws.w1_all[i], &ws.p1);
   }
-  if(n > OMEGA)
+  if(fail || n > OMEGA)
     goto rej;
-
-  /* Phase 4 (accepted signature only): pack final z = y + c*s1 in-place into sig_z */
-  poly_challenge_stream(&ws.p0, sig, &ws.st);
-  poly_ntt(&ws.p0);
-  for(j = 0; j < L; ++j) {
-    polyeta_unpack(&ws.p1, sk_s1 + j*POLYETA_PACKEDBYTES);
-    poly_ntt(&ws.p1);
-    poly_pointwise_montgomery(&ws.p1, &ws.p0, &ws.p1);
-    poly_invntt_tomont(&ws.p1);
-    polyz_unpack_add(&ws.p1, sig_z + j*POLYZ_PACKEDBYTES);
-    poly_reduce(&ws.p1);
-    polyz_pack(sig_z + j*POLYZ_PACKEDBYTES, &ws.p1);
-  }
 
   /* Encode accepted public hints h into sig_h */
   for(i = 0; i < OMEGA + K; ++i)
@@ -287,7 +265,7 @@ rej:
   k = 0;
   for(i = 0; i < K; ++i) {
     for(j = 0; j < N; ++j) {
-      if((ws.h_bits[i * (N / 8) + (j >> 3)] >> (j & 7U)) & 1U)
+      if((ws.u.h_bits[i * (N / 8) + (j >> 3)] >> (j & 7U)) & 1U)
         sig_h[k++] = (uint8_t)j;
     }
     sig_h[OMEGA + i] = (uint8_t)k;

@@ -136,20 +136,26 @@ void poly_sub_sparse_mul(poly *acc,
 #define poly_decompose_pack_w1 DILITHIUM_NAMESPACE(poly_decompose_pack_w1)
 void poly_decompose_pack_w1(uint8_t w1_row[POLYW1_PACKEDBYTES], const poly *w);
 
+#if GAMMA2 == (Q-1)/88
+#define POLYW0_PACKEDBYTES 576
+#elif GAMMA2 == (Q-1)/32
+#define POLYW0_PACKEDBYTES 608
+#endif
+
 #define poly_decompose_pack_w0_w1 DILITHIUM_NAMESPACE(poly_decompose_pack_w0_w1)
-void poly_decompose_pack_w0_w1(uint8_t w0_packed[POLYZ_PACKEDBYTES],
+void poly_decompose_pack_w0_w1(uint8_t w0_packed[POLYW0_PACKEDBYTES],
                                uint8_t w1_row[POLYW1_PACKEDBYTES],
                                const poly *w);
 
 #define poly_w0_sub_reduce_chknorm_repack \
         DILITHIUM_NAMESPACE(poly_w0_sub_reduce_chknorm_repack)
-int poly_w0_sub_reduce_chknorm_repack(uint8_t w0_packed[POLYZ_PACKEDBYTES],
+int poly_w0_sub_reduce_chknorm_repack(uint8_t w0_packed[POLYW0_PACKEDBYTES],
                                       const poly *cs2,
                                       int32_t bound);
 
 #define poly_make_hint_w0_packed DILITHIUM_NAMESPACE(poly_make_hint_w0_packed)
 unsigned int poly_make_hint_w0_packed(uint8_t h_bits_row[N / 8],
-                                      const uint8_t w0_packed[POLYZ_PACKEDBYTES],
+                                      const uint8_t w0_packed[POLYW0_PACKEDBYTES],
                                       const uint8_t w1_row[POLYW1_PACKEDBYTES],
                                       const poly *ct0);
 

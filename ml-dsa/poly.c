@@ -1175,7 +1175,62 @@ void poly_decompose_pack_w1(uint8_t w1_row[POLYW1_PACKEDBYTES], const poly *w)
 #endif
 }
 
-void poly_decompose_pack_w0_w1(uint8_t w0_packed[POLYZ_PACKEDBYTES],
+#if GAMMA2 == (Q-1)/32
+static inline void pack_w0_oct(uint8_t r[19], const int32_t c[8])
+{
+  uint32_t u0 = (uint32_t)(GAMMA2 - c[0]) & 0x7FFFFU;
+  uint32_t u1 = (uint32_t)(GAMMA2 - c[1]) & 0x7FFFFU;
+  uint32_t u2 = (uint32_t)(GAMMA2 - c[2]) & 0x7FFFFU;
+  uint32_t u3 = (uint32_t)(GAMMA2 - c[3]) & 0x7FFFFU;
+  uint32_t u4 = (uint32_t)(GAMMA2 - c[4]) & 0x7FFFFU;
+  uint32_t u5 = (uint32_t)(GAMMA2 - c[5]) & 0x7FFFFU;
+  uint32_t u6 = (uint32_t)(GAMMA2 - c[6]) & 0x7FFFFU;
+  uint32_t u7 = (uint32_t)(GAMMA2 - c[7]) & 0x7FFFFU;
+
+  r[0]  = (uint8_t)u0;
+  r[1]  = (uint8_t)(u0 >> 8);
+  r[2]  = (uint8_t)((u0 >> 16) | (u1 << 3));
+  r[3]  = (uint8_t)(u1 >> 5);
+  r[4]  = (uint8_t)((u1 >> 13) | (u2 << 6));
+  r[5]  = (uint8_t)(u2 >> 2);
+  r[6]  = (uint8_t)(u2 >> 10);
+  r[7]  = (uint8_t)((u2 >> 18) | (u3 << 1));
+  r[8]  = (uint8_t)(u3 >> 7);
+  r[9]  = (uint8_t)((u3 >> 15) | (u4 << 4));
+  r[10] = (uint8_t)(u4 >> 4);
+  r[11] = (uint8_t)((u4 >> 12) | (u5 << 7));
+  r[12] = (uint8_t)(u5 >> 1);
+  r[13] = (uint8_t)(u5 >> 9);
+  r[14] = (uint8_t)((u5 >> 17) | (u6 << 2));
+  r[15] = (uint8_t)(u6 >> 6);
+  r[16] = (uint8_t)((u6 >> 14) | (u7 << 5));
+  r[17] = (uint8_t)(u7 >> 3);
+  r[18] = (uint8_t)(u7 >> 11);
+}
+
+static inline void unpack_w0_oct(int32_t c[8], const uint8_t a[19])
+{
+  uint32_t u0 = (a[0] | ((uint32_t)a[1] << 8) | ((uint32_t)a[2] << 16)) & 0x7FFFFU;
+  uint32_t u1 = ((a[2] >> 3) | ((uint32_t)a[3] << 5) | ((uint32_t)a[4] << 13)) & 0x7FFFFU;
+  uint32_t u2 = ((a[4] >> 6) | ((uint32_t)a[5] << 2) | ((uint32_t)a[6] << 10) | ((uint32_t)a[7] << 18)) & 0x7FFFFU;
+  uint32_t u3 = ((a[7] >> 1) | ((uint32_t)a[8] << 7) | ((uint32_t)a[9] << 15)) & 0x7FFFFU;
+  uint32_t u4 = ((a[9] >> 4) | ((uint32_t)a[10] << 4) | ((uint32_t)a[11] << 12)) & 0x7FFFFU;
+  uint32_t u5 = ((a[11] >> 7) | ((uint32_t)a[12] << 1) | ((uint32_t)a[13] << 9) | ((uint32_t)a[14] << 17)) & 0x7FFFFU;
+  uint32_t u6 = ((a[14] >> 2) | ((uint32_t)a[15] << 6) | ((uint32_t)a[16] << 14)) & 0x7FFFFU;
+  uint32_t u7 = ((a[16] >> 5) | ((uint32_t)a[17] << 3) | ((uint32_t)a[18] << 11)) & 0x7FFFFU;
+
+  c[0] = (int32_t)GAMMA2 - (int32_t)u0;
+  c[1] = (int32_t)GAMMA2 - (int32_t)u1;
+  c[2] = (int32_t)GAMMA2 - (int32_t)u2;
+  c[3] = (int32_t)GAMMA2 - (int32_t)u3;
+  c[4] = (int32_t)GAMMA2 - (int32_t)u4;
+  c[5] = (int32_t)GAMMA2 - (int32_t)u5;
+  c[6] = (int32_t)GAMMA2 - (int32_t)u6;
+  c[7] = (int32_t)GAMMA2 - (int32_t)u7;
+}
+#endif
+
+void poly_decompose_pack_w0_w1(uint8_t w0_packed[POLYW0_PACKEDBYTES],
                                uint8_t w1_row[POLYW1_PACKEDBYTES],
                                const poly *w)
 {
@@ -1195,12 +1250,16 @@ void poly_decompose_pack_w0_w1(uint8_t w0_packed[POLYZ_PACKEDBYTES],
     pack_z_quad(&w0_packed[9*i], l0, l1, l2, l3);
   }
 #elif GAMMA2 == (Q-1)/32
-  int32_t l0, l1, h0, h1;
-  for(i = 0; i < N/2; ++i) {
-    h0 = decompose(&l0, w->coeffs[2*i+0]);
-    h1 = decompose(&l1, w->coeffs[2*i+1]);
-    w1_row[i] = (uint8_t)(h0 | (h1 << 4));
-    pack_z_pair(&w0_packed[5*i], l0, l1);
+  int32_t l[8];
+  int32_t h0, h1;
+  unsigned int k;
+  for(i = 0; i < N/8; ++i) {
+    for(k = 0; k < 4; ++k) {
+      h0 = decompose(&l[2*k+0], w->coeffs[8*i+2*k+0]);
+      h1 = decompose(&l[2*k+1], w->coeffs[8*i+2*k+1]);
+      w1_row[4*i+k] = (uint8_t)(h0 | (h1 << 4));
+    }
+    pack_w0_oct(&w0_packed[19*i], l);
   }
 #endif
 }
@@ -1212,14 +1271,14 @@ static inline uint32_t chknorm_coeff(int32_t r, int32_t bound)
   return (uint32_t)(bound - 1 - abs_r) >> 31;
 }
 
-int poly_w0_sub_reduce_chknorm_repack(uint8_t w0_packed[POLYZ_PACKEDBYTES],
+int poly_w0_sub_reduce_chknorm_repack(uint8_t w0_packed[POLYW0_PACKEDBYTES],
                                       const poly *cs2,
                                       int32_t bound)
 {
   unsigned int i;
   uint32_t fail = 0;
 
-#if GAMMA1 == (1 << 17)
+#if GAMMA2 == (Q-1)/88
   int32_t c0, c1, c2, c3;
   for(i = 0; i < N/4; ++i) {
     unpack_z_quad(&w0_packed[9*i], &c0, &c1, &c2, &c3);
@@ -1233,22 +1292,23 @@ int poly_w0_sub_reduce_chknorm_repack(uint8_t w0_packed[POLYZ_PACKEDBYTES],
     fail |= chknorm_coeff(c3, bound);
     pack_z_quad(&w0_packed[9*i], c0, c1, c2, c3);
   }
-#elif GAMMA1 == (1 << 19)
-  int32_t c0, c1;
-  for(i = 0; i < N/2; ++i) {
-    unpack_z_pair(&w0_packed[5*i], &c0, &c1);
-    c0 = reduce32(c0 - cs2->coeffs[2*i+0]);
-    c1 = reduce32(c1 - cs2->coeffs[2*i+1]);
-    fail |= chknorm_coeff(c0, bound);
-    fail |= chknorm_coeff(c1, bound);
-    pack_z_pair(&w0_packed[5*i], c0, c1);
+#elif GAMMA2 == (Q-1)/32
+  int32_t c[8];
+  unsigned int k;
+  for(i = 0; i < N/8; ++i) {
+    unpack_w0_oct(c, &w0_packed[19*i]);
+    for(k = 0; k < 8; ++k) {
+      c[k] = reduce32(c[k] - cs2->coeffs[8*i+k]);
+      fail |= chknorm_coeff(c[k], bound);
+    }
+    pack_w0_oct(&w0_packed[19*i], c);
   }
 #endif
   return (int)fail;
 }
 
 unsigned int poly_make_hint_w0_packed(uint8_t h_bits_row[N / 8],
-                                      const uint8_t w0_packed[POLYZ_PACKEDBYTES],
+                                      const uint8_t w0_packed[POLYW0_PACKEDBYTES],
                                       const uint8_t w1_row[POLYW1_PACKEDBYTES],
                                       const poly *ct0)
 {
@@ -1272,16 +1332,20 @@ unsigned int poly_make_hint_w0_packed(uint8_t h_bits_row[N / 8],
     s += b0 + b1 + b2 + b3;
   }
 #elif GAMMA2 == (Q-1)/32
-  int32_t r0, r1, h0, h1;
-  unsigned int b0, b1;
-  for(i = 0; i < N/2; ++i) {
-    unpack_z_pair(&w0_packed[5*i], &r0, &r1);
-    h0 = w1_row[i] & 0x0F;
-    h1 = w1_row[i] >> 4;
-    b0 = make_hint(r0 + ct0->coeffs[2*i+0], h0);
-    b1 = make_hint(r1 + ct0->coeffs[2*i+1], h1);
-    h_bits_row[i >> 2] |= (uint8_t)((b0 << (2 * (i & 3U))) | (b1 << (2 * (i & 3U) + 1)));
-    s += b0 + b1;
+  int32_t r[8];
+  unsigned int k, bits, b0, b1;
+  for(i = 0; i < N/8; ++i) {
+    unpack_w0_oct(r, &w0_packed[19*i]);
+    bits = 0;
+    for(k = 0; k < 4; ++k) {
+      int32_t h0 = w1_row[4*i+k] & 0x0F;
+      int32_t h1 = w1_row[4*i+k] >> 4;
+      b0 = make_hint(r[2*k+0] + ct0->coeffs[8*i+2*k+0], h0);
+      b1 = make_hint(r[2*k+1] + ct0->coeffs[8*i+2*k+1], h1);
+      bits |= (b0 << (2*k)) | (b1 << (2*k+1));
+      s += b0 + b1;
+    }
+    h_bits_row[i] = (uint8_t)bits;
   }
 #endif
   return s;
