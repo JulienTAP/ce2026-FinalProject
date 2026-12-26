@@ -342,11 +342,12 @@ void poly_uniform(poly *a,
 {
   unsigned int ctr = 0;
   stream128_state state;
-  const uint8_t *buf = (const uint8_t *)state.s;
+  uint8_t buf[SHAKE128_RATE];
 
   stream128_init(&state, seed, nonce);
   while(ctr < N) {
-    KeccakF1600_StatePermute(state.s);
+    KeccakF1600_StatePermute_ir(state.s);
+    keccak_squeeze_lanes_ir(buf, state.s, SHAKE128_RATE / 8);
     ctr += rej_uniform(a->coeffs + ctr, N - ctr, buf, SHAKE128_RATE);
   }
 }
@@ -928,51 +929,60 @@ void polyz_unpack_add(poly *r, const uint8_t *a)
 #endif
 }
 
+/* ASM fused public matrix A rejection-sampler + Montgomery MAC (poly_asm.S) */
+extern unsigned int rej_uniform_set_block_fast_asm(int32_t *acc, const int32_t *v,
+                                                   const uint32_t *buf42);
+extern unsigned int rej_uniform_acc_block_fast_asm(int32_t *acc, const int32_t *v,
+                                                   const uint32_t *buf42);
+extern unsigned int rej_uniform_set_block_tail_asm(int32_t *acc, const int32_t *v,
+                                                   const uint32_t *buf42, unsigned int rem);
+extern unsigned int rej_uniform_acc_block_tail_asm(int32_t *acc, const int32_t *v,
+                                                   const uint32_t *buf42, unsigned int rem);
+extern void poly_sub_sparse_mul_asm(int32_t *acc, const int32_t *t1,
+                                    const uint8_t *pos_arr, const uint32_t neg_words[2]);
+
 /*************************************************
 * Name:        poly_uniform_pointwise_acc_montgomery
 *
-* Description: Stream matrix entry A[i][j] from SHAKE128(rho|nonce) and
-*              accumulate pointwise Montgomery product with v into acc
-*              without allocating any polynomial buffer for A[i][j].
+* Description: Stream matrix entry A[i][j] from SHAKE128(rho|nonce) in
+*              persistent bit-interleaved IR and fuse 3-word->4-coeff rejection
+*              sampling with Montgomery multiply-accumulate in ASM.
+*              First 4 blocks (max 4*56 = 224 < 256) skip the bound check.
 **************************************************/
 void poly_uniform_pointwise_acc_montgomery(poly *acc,
                                            const poly *v,
                                            const uint8_t rho[SEEDBYTES],
                                            uint16_t nonce,
                                            keccak_state *st,
+                                           uint32_t buf42[SHAKE128_RATE / 4],
                                            int init)
 {
   unsigned int ctr = 0;
-  unsigned int pos;
-  const uint8_t *buf = (const uint8_t *)st->s;
-  uint32_t t;
-  int32_t prod;
+  unsigned int blk;
 
   stream128_init(st, rho, nonce);
+  for(blk = 0; blk < 4; ++blk) {
+    KeccakF1600_StatePermute_ir(st->s);
+    keccak_squeeze_lanes_ir((uint8_t *)buf42, st->s, SHAKE128_RATE / 8);
+    if(init)
+      ctr += rej_uniform_set_block_fast_asm(acc->coeffs + ctr, v->coeffs + ctr, buf42);
+    else
+      ctr += rej_uniform_acc_block_fast_asm(acc->coeffs + ctr, v->coeffs + ctr, buf42);
+  }
   while(ctr < N) {
-    KeccakF1600_StatePermute(st->s);
-    for(pos = 0; pos + 3 <= SHAKE128_RATE && ctr < N; pos += 3) {
-      t  = (uint32_t)buf[pos];
-      t |= (uint32_t)buf[pos + 1] << 8;
-      t |= (uint32_t)buf[pos + 2] << 16;
-      t &= 0x7FFFFF;
-      if(t < Q) {
-        prod = montgomery_reduce((int64_t)(int32_t)t * v->coeffs[ctr]);
-        if(init)
-          acc->coeffs[ctr] = prod;
-        else
-          acc->coeffs[ctr] += prod;
-        ctr++;
-      }
-    }
+    KeccakF1600_StatePermute_ir(st->s);
+    keccak_squeeze_lanes_ir((uint8_t *)buf42, st->s, SHAKE128_RATE / 8);
+    if(init)
+      ctr += rej_uniform_set_block_tail_asm(acc->coeffs + ctr, v->coeffs + ctr, buf42, N - ctr);
+    else
+      ctr += rej_uniform_acc_block_tail_asm(acc->coeffs + ctr, v->coeffs + ctr, buf42, N - ctr);
   }
 }
 
 /*************************************************
 * Name:        poly_uniform_eta_stream
 *
-* Description: Streaming poly_uniform_eta using caller-provided keccak_state
-*              with zero temporary block buffer.
+* Description: Streaming poly_uniform_eta using persistent IR sponge.
 **************************************************/
 void poly_uniform_eta_stream(poly *a,
                              const uint8_t seed[CRHBYTES],
@@ -980,11 +990,12 @@ void poly_uniform_eta_stream(poly *a,
                              keccak_state *st)
 {
   unsigned int ctr = 0;
-  const uint8_t *buf = (const uint8_t *)st->s;
+  uint8_t buf[SHAKE256_RATE];
 
   stream256_init(st, seed, nonce);
   while(ctr < N) {
-    KeccakF1600_StatePermute(st->s);
+    KeccakF1600_StatePermute_ir(st->s);
+    keccak_squeeze_lanes_ir(buf, st->s, SHAKE256_RATE / 8);
     ctr += rej_eta(a->coeffs + ctr, N - ctr, buf, SHAKE256_RATE);
   }
 }
@@ -995,7 +1006,7 @@ static void poly_uniform_gamma1_common(poly *a,
                                        keccak_state *st,
                                        int add)
 {
-  const uint8_t *sbytes = (const uint8_t *)st->s;
+  uint8_t sbytes[SHAKE256_RATE];
   unsigned int pos = SHAKE256_RATE;
   unsigned int i, k;
 #if GAMMA1 == (1 << 17)
@@ -1019,7 +1030,8 @@ static void poly_uniform_gamma1_common(poly *a,
     } else {
       for(k = 0; k < step; ++k) {
         if(pos >= SHAKE256_RATE) {
-          KeccakF1600_StatePermute(st->s);
+          KeccakF1600_StatePermute_ir(st->s);
+          keccak_squeeze_lanes_ir(sbytes, st->s, SHAKE256_RATE / 8);
           pos = 0;
         }
         tmp[k] = sbytes[pos++];
@@ -1075,12 +1087,13 @@ void poly_challenge_stream(poly *c,
 {
   unsigned int i, b, pos;
   uint64_t signs;
-  const uint8_t *buf = (const uint8_t *)st->s;
+  uint8_t buf[SHAKE256_RATE];
 
   shake256_init(st);
   shake256_absorb(st, seed, CTILDEBYTES);
   shake256_finalize(st);
-  KeccakF1600_StatePermute(st->s);
+  KeccakF1600_StatePermute_ir(st->s);
+  keccak_squeeze_lanes_ir(buf, st->s, SHAKE256_RATE / 8);
 
   signs = 0;
   for(i = 0; i < 8; ++i)
@@ -1092,7 +1105,8 @@ void poly_challenge_stream(poly *c,
   for(i = N - TAU; i < N; ++i) {
     do {
       if(pos >= SHAKE256_RATE) {
-        KeccakF1600_StatePermute(st->s);
+        KeccakF1600_StatePermute_ir(st->s);
+        keccak_squeeze_lanes_ir(buf, st->s, SHAKE256_RATE / 8);
         pos = 0;
       }
       b = buf[pos++];
@@ -1129,24 +1143,10 @@ void poly_sub_sparse_mul(poly *acc,
                          const uint8_t pos_arr[TAU],
                          uint64_t neg_mask)
 {
-  unsigned int k, m, p;
-  int32_t *ap = acc->coeffs;
-  const int32_t *tp = t1_shifted->coeffs;
-
-  for(k = 0; k < TAU; ++k) {
-    p = pos_arr[k];
-    if((neg_mask >> k) & 1U) {
-      for(m = 0; m < N - p; ++m)
-        ap[m + p] += tp[m];
-      for(; m < N; ++m)
-        ap[m + p - N] -= tp[m];
-    } else {
-      for(m = 0; m < N - p; ++m)
-        ap[m + p] -= tp[m];
-      for(; m < N; ++m)
-        ap[m + p - N] += tp[m];
-    }
-  }
+  uint32_t neg_words[2];
+  neg_words[0] = (uint32_t)neg_mask;
+  neg_words[1] = (uint32_t)(neg_mask >> 32);
+  poly_sub_sparse_mul_asm(acc->coeffs, t1_shifted->coeffs, pos_arr, neg_words);
 }
 
 void poly_decompose_pack_w1(uint8_t w1_row[POLYW1_PACKEDBYTES], const poly *w)

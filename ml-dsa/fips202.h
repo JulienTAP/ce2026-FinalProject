@@ -20,6 +20,11 @@ typedef struct {
 extern const uint64_t KeccakF_RoundConstants[];
 
 void KeccakF1600_StatePermute(uint64_t state[25]);
+void KeccakF1600_StatePermute_ir(uint64_t state_ir[25]);
+void keccak_absorb_lanes_ir(uint64_t state_ir[25], const uint8_t *in, size_t nlanes);
+void keccak_squeeze_lanes_ir(uint8_t *out, const uint64_t state_ir[25], size_t nlanes);
+void keccak_xor_lane_ir(uint64_t state_ir[25], unsigned int lane_idx, uint32_t lo, uint32_t hi);
+void keccak_squeeze_lane_ir(uint8_t out[8], const uint64_t state_ir[25], unsigned int lane_idx);
 
 #define shake128_init FIPS202_NAMESPACE(shake128_init)
 void shake128_init(keccak_state *state);

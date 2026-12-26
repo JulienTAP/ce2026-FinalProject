@@ -7,38 +7,40 @@
 #include <stdint.h>
 #include "fips202.h"
 
-/*************************************************
-* Name:        load64
-*
-* Description: Load 8 bytes into uint64_t in little-endian order
-*
-* Arguments:   - const uint8_t *x: pointer to input byte array
-*
-* Returns the loaded 64-bit unsigned integer
-**************************************************/
-static uint64_t load64(const uint8_t x[8]) {
-  unsigned int i;
-  uint64_t r = 0;
+/* Persistent bit-interleaved IR helpers for fips202.c */
+static void xor_bytes_ir(uint64_t s[25],
+                         unsigned int pos,
+                         const uint8_t *in,
+                         size_t len)
+{
+  unsigned int off;
+  size_t take, i;
+  uint64_t w;
 
-  for(i=0;i<8;i++)
-    r |= (uint64_t)x[i] << 8*i;
+  if(len == 0)
+    return;
 
-  return r;
-}
+  if(pos == 0 && len >= 8) {
+    size_t nlanes = len >> 3;
+    keccak_absorb_lanes_ir(s, in, nlanes);
+    in += nlanes * 8;
+    len -= nlanes * 8;
+    pos += (unsigned int)(nlanes * 8);
+  }
 
-/*************************************************
-* Name:        store64
-*
-* Description: Store a 64-bit integer to array of 8 bytes in little-endian order
-*
-* Arguments:   - uint8_t *x: pointer to the output byte array (allocated)
-*              - uint64_t u: input 64-bit unsigned integer
-**************************************************/
-static void store64(uint8_t x[8], uint64_t u) {
-  unsigned int i;
-
-  for(i=0;i<8;i++)
-    x[i] = u >> 8*i;
+  while(len > 0) {
+    off = pos & 7U;
+    take = 8U - off;
+    if(take > len)
+      take = len;
+    w = 0;
+    for(i = 0; i < take; ++i)
+      w |= (uint64_t)in[i] << (8U * (off + i));
+    keccak_xor_lane_ir(s, pos >> 3, (uint32_t)w, (uint32_t)(w >> 32));
+    in += take;
+    len -= take;
+    pos += (unsigned int)take;
+  }
 }
 
 /* Keccak round constants */
@@ -86,15 +88,7 @@ static void keccak_init(uint64_t s[25])
 /*************************************************
 * Name:        keccak_absorb
 *
-* Description: Absorb step of Keccak; incremental.
-*
-* Arguments:   - uint64_t *s: pointer to Keccak state
-*              - unsigned int pos: position in current block to be absorbed
-*              - unsigned int r: rate in bytes (e.g., 168 for SHAKE128)
-*              - const uint8_t *in: pointer to input to be absorbed into s
-*              - size_t inlen: length of input in bytes
-*
-* Returns new position pos in current block
+* Description: Absorb step of Keccak; incremental (persistent IR state).
 **************************************************/
 static unsigned int keccak_absorb(uint64_t s[25],
                                   unsigned int pos,
@@ -102,52 +96,41 @@ static unsigned int keccak_absorb(uint64_t s[25],
                                   const uint8_t *in,
                                   size_t inlen)
 {
-  unsigned int i;
-
-  while(pos+inlen >= r) {
-    for(i=pos;i<r;i++)
-      s[i/8] ^= (uint64_t)*in++ << 8*(i%8);
-    inlen -= r-pos;
-    KeccakF1600_StatePermute(s);
+  while(pos + inlen >= r) {
+    if(pos == 0) {
+      keccak_absorb_lanes_ir(s, in, r >> 3);
+      in += r;
+      inlen -= r;
+    } else {
+      unsigned int take = r - pos;
+      xor_bytes_ir(s, pos, in, take);
+      in += take;
+      inlen -= take;
+    }
+    KeccakF1600_StatePermute_ir(s);
     pos = 0;
   }
 
-  for(i=pos;i<pos+inlen;i++)
-    s[i/8] ^= (uint64_t)*in++ << 8*(i%8);
-
-  return i;
+  xor_bytes_ir(s, pos, in, inlen);
+  return pos + (unsigned int)inlen;
 }
 
 /*************************************************
 * Name:        keccak_finalize
 *
-* Description: Finalize absorb step.
-*
-* Arguments:   - uint64_t *s: pointer to Keccak state
-*              - unsigned int pos: position in current block to be absorbed
-*              - unsigned int r: rate in bytes (e.g., 168 for SHAKE128)
-*              - uint8_t p: domain separation byte
+* Description: Finalize absorb step (persistent IR state).
 **************************************************/
 static void keccak_finalize(uint64_t s[25], unsigned int pos, unsigned int r, uint8_t p)
 {
-  s[pos/8] ^= (uint64_t)p << 8*(pos%8);
-  s[r/8-1] ^= 1ULL << 63;
+  uint64_t w = (uint64_t)p << (8U * (pos & 7U));
+  keccak_xor_lane_ir(s, pos >> 3, (uint32_t)w, (uint32_t)(w >> 32));
+  keccak_xor_lane_ir(s, (r >> 3) - 1U, 0U, 0x80000000U);
 }
 
 /*************************************************
 * Name:        keccak_squeeze
 *
-* Description: Squeeze step of Keccak. Squeezes arbitratrily many bytes.
-*              Modifies the state. Can be called multiple times to keep
-*              squeezing, i.e., is incremental.
-*
-* Arguments:   - uint8_t *out: pointer to output
-*              - size_t outlen: number of bytes to be squeezed (written to out)
-*              - uint64_t *s: pointer to input/output Keccak state
-*              - unsigned int pos: number of bytes in current block already squeezed
-*              - unsigned int r: rate in bytes (e.g., 168 for SHAKE128)
-*
-* Returns new position pos in current block
+* Description: Squeeze step of Keccak (persistent IR state).
 **************************************************/
 static unsigned int keccak_squeeze(uint8_t *out,
                                    size_t outlen,
@@ -155,34 +138,42 @@ static unsigned int keccak_squeeze(uint8_t *out,
                                    unsigned int pos,
                                    unsigned int r)
 {
-  unsigned int i;
+  uint8_t lane[8];
+  unsigned int off, i;
+  size_t take;
 
-  while(outlen) {
+  while(outlen > 0) {
     if(pos == r) {
-      KeccakF1600_StatePermute(s);
+      KeccakF1600_StatePermute_ir(s);
       pos = 0;
     }
-    for(i=pos;i < r && i < pos+outlen; i++)
-      *out++ = s[i/8] >> 8*(i%8);
-    outlen -= i-pos;
-    pos = i;
+    if(pos == 0 && outlen >= 8) {
+      size_t nlanes = (outlen < r ? outlen : r) >> 3;
+      keccak_squeeze_lanes_ir(out, s, nlanes);
+      out += nlanes * 8;
+      outlen -= nlanes * 8;
+      pos += (unsigned int)(nlanes * 8);
+    } else {
+      off = pos & 7U;
+      take = 8U - off;
+      if(take > outlen)
+        take = outlen;
+      keccak_squeeze_lane_ir(lane, s, pos >> 3);
+      for(i = 0; i < take; ++i)
+        out[i] = lane[off + i];
+      out += take;
+      outlen -= take;
+      pos += (unsigned int)take;
+    }
   }
 
   return pos;
 }
 
-
 /*************************************************
 * Name:        keccak_absorb_once
 *
-* Description: Absorb step of Keccak;
-*              non-incremental, starts by zeroeing the state.
-*
-* Arguments:   - uint64_t *s: pointer to (uninitialized) output Keccak state
-*              - unsigned int r: rate in bytes (e.g., 168 for SHAKE128)
-*              - const uint8_t *in: pointer to input to be absorbed into s
-*              - size_t inlen: length of input in bytes
-*              - uint8_t p: domain-separation byte for different Keccak-derived functions
+* Description: Absorb step of Keccak; non-incremental (persistent IR state).
 **************************************************/
 static void keccak_absorb_once(uint64_t s[25],
                                unsigned int r,
@@ -196,44 +187,29 @@ static void keccak_absorb_once(uint64_t s[25],
     s[i] = 0;
 
   while(inlen >= r) {
-    for(i=0;i<r/8;i++)
-      s[i] ^= load64(in+8*i);
+    keccak_absorb_lanes_ir(s, in, r >> 3);
     in += r;
     inlen -= r;
-    KeccakF1600_StatePermute(s);
+    KeccakF1600_StatePermute_ir(s);
   }
 
-  for(i=0;i<inlen;i++)
-    s[i/8] ^= (uint64_t)in[i] << 8*(i%8);
-
-  s[i/8] ^= (uint64_t)p << 8*(i%8);
-  s[(r-1)/8] ^= 1ULL << 63;
+  xor_bytes_ir(s, 0, in, inlen);
+  keccak_finalize(s, (unsigned int)inlen, r, p);
 }
 
 /*************************************************
 * Name:        keccak_squeezeblocks
 *
-* Description: Squeeze step of Keccak. Squeezes full blocks of r bytes each.
-*              Modifies the state. Can be called multiple times to keep
-*              squeezing, i.e., is incremental. Assumes zero bytes of current
-*              block have already been squeezed.
-*
-* Arguments:   - uint8_t *out: pointer to output blocks
-*              - size_t nblocks: number of blocks to be squeezed (written to out)
-*              - uint64_t *s: pointer to input/output Keccak state
-*              - unsigned int r: rate in bytes (e.g., 168 for SHAKE128)
+* Description: Squeeze step of Keccak; full blocks (persistent IR state).
 **************************************************/
 static void keccak_squeezeblocks(uint8_t *out,
                                  size_t nblocks,
                                  uint64_t s[25],
                                  unsigned int r)
 {
-  unsigned int i;
-
   while(nblocks) {
-    KeccakF1600_StatePermute(s);
-    for(i=0;i<r/8;i++)
-      store64(out+8*i, s[i]);
+    KeccakF1600_StatePermute_ir(s);
+    keccak_squeeze_lanes_ir(out, s, r >> 3);
     out += r;
     nblocks -= 1;
   }
@@ -470,13 +446,11 @@ void shake256(uint8_t *out, size_t outlen, const uint8_t *in, size_t inlen)
 **************************************************/
 void sha3_256(uint8_t h[32], const uint8_t *in, size_t inlen)
 {
-  unsigned int i;
   uint64_t s[25];
 
   keccak_absorb_once(s, SHA3_256_RATE, in, inlen, 0x06);
-  KeccakF1600_StatePermute(s);
-  for(i=0;i<4;i++)
-    store64(h+8*i,s[i]);
+  KeccakF1600_StatePermute_ir(s);
+  keccak_squeeze_lanes_ir(h, s, 4);
 }
 
 /*************************************************
@@ -490,11 +464,9 @@ void sha3_256(uint8_t h[32], const uint8_t *in, size_t inlen)
 **************************************************/
 void sha3_512(uint8_t h[64], const uint8_t *in, size_t inlen)
 {
-  unsigned int i;
   uint64_t s[25];
 
   keccak_absorb_once(s, SHA3_512_RATE, in, inlen, 0x06);
-  KeccakF1600_StatePermute(s);
-  for(i=0;i<8;i++)
-    store64(h+8*i,s[i]);
+  KeccakF1600_StatePermute_ir(s);
+  keccak_squeeze_lanes_ir(h, s, 8);
 }

@@ -32,6 +32,7 @@ int crypto_sign_keypair_internal(uint8_t *pk, uint8_t *sk,
     } u0;
     poly p1;
     keccak_state st;
+    uint32_t buf42[SHAKE128_RATE / 4];
     uint8_t rhoprime[CRHBYTES];
   } ws;
   unsigned int i, j;
@@ -66,7 +67,7 @@ int crypto_sign_keypair_internal(uint8_t *pk, uint8_t *sk,
       poly_ntt(&ws.p1);
       poly_uniform_pointwise_acc_montgomery(&ws.u0.p0, &ws.p1, pk,
                                             (uint16_t)((i << 8) + j),
-                                            &ws.st, j == 0);
+                                            &ws.st, ws.buf42, j == 0);
     }
     poly_reduce(&ws.u0.p0);
     poly_invntt_tomont(&ws.u0.p0);
@@ -141,7 +142,10 @@ int crypto_sign_signature_internal(uint8_t *sig,
     poly p1;
     keccak_state st;
     union {
-      keccak_state state_c;
+      struct {
+        keccak_state state_c;
+        uint32_t buf42[SHAKE128_RATE / 4];
+      } p1;
       uint8_t w0_packed[POLYZ_PACKEDBYTES];
     } u;
     uint8_t mu[CRHBYTES];
@@ -183,8 +187,8 @@ rej:
 
   /* Phase 1: sample y[0..L-1] ONCE (cached packed in sig_z, 0 B extra stack)
    * and stream w = Ay row-by-row to compute challenge c_tilde into sig[0..CTILDEBYTES-1] */
-  shake256_init(&ws.u.state_c);
-  shake256_absorb(&ws.u.state_c, ws.mu, CRHBYTES);
+  shake256_init(&ws.u.p1.state_c);
+  shake256_absorb(&ws.u.p1.state_c, ws.mu, CRHBYTES);
   for(i = 0; i < K; ++i) {
     for(j = 0; j < L; ++j) {
       if(i == 0) {
@@ -197,16 +201,16 @@ rej:
       poly_ntt(&ws.p1);
       poly_uniform_pointwise_acc_montgomery(&ws.p0, &ws.p1, rho,
                                             (uint16_t)((i << 8) + j),
-                                            &ws.st, j == 0);
+                                            &ws.st, ws.u.p1.buf42, j == 0);
     }
     poly_reduce(&ws.p0);
     poly_invntt_tomont(&ws.p0);
     poly_caddq(&ws.p0);
     poly_decompose_pack_w1(ws.w1_row, &ws.p0);
-    shake256_absorb(&ws.u.state_c, ws.w1_row, POLYW1_PACKEDBYTES);
+    shake256_absorb(&ws.u.p1.state_c, ws.w1_row, POLYW1_PACKEDBYTES);
   }
-  shake256_finalize(&ws.u.state_c);
-  shake256_squeeze(sig, CTILDEBYTES, &ws.u.state_c);
+  shake256_finalize(&ws.u.p1.state_c);
+  shake256_squeeze(sig, CTILDEBYTES, &ws.u.p1.state_c);
 
   /* Phase 2: check z = y + c*s1 infinity norm (leaving y cached in sig_z for Phase 3) */
   poly_challenge_stream(&ws.p0, sig, &ws.st);
@@ -233,7 +237,7 @@ rej:
       poly_ntt(&ws.p1);
       poly_uniform_pointwise_acc_montgomery(&ws.p0, &ws.p1, rho,
                                             (uint16_t)((i << 8) + j),
-                                            &ws.st, j == 0);
+                                            &ws.st, ws.u.p1.buf42, j == 0);
     }
     poly_reduce(&ws.p0);
     poly_invntt_tomont(&ws.p0);
@@ -404,9 +408,12 @@ int crypto_sign_verify_internal(const uint8_t *sig,
     poly p1;
     keccak_state st;
     keccak_state state_c2;
-    uint8_t mu[CRHBYTES];
-    uint8_t w1_row[POLYW1_PACKEDBYTES];
-    uint8_t c2[CTILDEBYTES];
+    union {
+      uint32_t buf42[SHAKE128_RATE / 4];
+      uint8_t mu[CRHBYTES];
+      uint8_t w1_row[POLYW1_PACKEDBYTES];
+      uint8_t c2[CTILDEBYTES];
+    } u;
     uint8_t c_pos[TAU];
     uint64_t c_neg_mask;
   } ws;
@@ -442,20 +449,20 @@ int crypto_sign_verify_internal(const uint8_t *sig,
 
   /* Compute CRH(H(rho, t1), pre, msg) */
   shake256_absorb_once(&ws.st, pk, CRYPTO_PUBLICKEYBYTES);
-  shake256_squeeze(ws.mu, TRBYTES, &ws.st);
+  shake256_squeeze(ws.u.mu, TRBYTES, &ws.st);
   shake256_init(&ws.st);
-  shake256_absorb(&ws.st, ws.mu, TRBYTES);
+  shake256_absorb(&ws.st, ws.u.mu, TRBYTES);
   shake256_absorb(&ws.st, pre, prelen);
   shake256_absorb(&ws.st, m, mlen);
   shake256_finalize(&ws.st);
-  shake256_squeeze(ws.mu, CRHBYTES, &ws.st);
+  shake256_squeeze(ws.u.mu, CRHBYTES, &ws.st);
 
   /* Compact challenge representation using p0 as scratch */
   poly_challenge_compact(ws.c_pos, &ws.c_neg_mask, sig, &ws.st, &ws.p0);
 
   /* Compute w1' = UseHint(Az - c * 2^D * t1, h) row-by-row */
   shake256_init(&ws.state_c2);
-  shake256_absorb(&ws.state_c2, ws.mu, CRHBYTES);
+  shake256_absorb(&ws.state_c2, ws.u.mu, CRHBYTES);
   k = 0;
   for(i = 0; i < K; ++i) {
     for(j = 0; j < L; ++j) {
@@ -463,7 +470,7 @@ int crypto_sign_verify_internal(const uint8_t *sig,
       poly_ntt(&ws.p1);
       poly_uniform_pointwise_acc_montgomery(&ws.p0, &ws.p1, pk,
                                             (uint16_t)((i << 8) + j),
-                                            &ws.st, j == 0);
+                                            &ws.st, ws.u.buf42, j == 0);
     }
     poly_reduce(&ws.p0);
     poly_invntt_tomont(&ws.p0);
@@ -488,14 +495,14 @@ int crypto_sign_verify_internal(const uint8_t *sig,
     }
     k = h_end;
 
-    polyw1_pack(ws.w1_row, &ws.p0);
-    shake256_absorb(&ws.state_c2, ws.w1_row, POLYW1_PACKEDBYTES);
+    polyw1_pack(ws.u.w1_row, &ws.p0);
+    shake256_absorb(&ws.state_c2, ws.u.w1_row, POLYW1_PACKEDBYTES);
   }
   shake256_finalize(&ws.state_c2);
-  shake256_squeeze(ws.c2, CTILDEBYTES, &ws.state_c2);
+  shake256_squeeze(ws.u.c2, CTILDEBYTES, &ws.state_c2);
 
   for(i = 0; i < CTILDEBYTES; ++i) {
-    if(sig[i] != ws.c2[i])
+    if(sig[i] != ws.u.c2[i])
       return -1;
   }
 

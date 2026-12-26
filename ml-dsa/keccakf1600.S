@@ -1,20 +1,20 @@
-/* High-speed Ultra-Compact Bit-Interleaved Keccak-f[1600] for Arm Cortex-M4 (Armv7E-M).
+/* High-speed 24 MHz (0-WS) FPU-Register Bit-Interleaved Keccak-f[1600] for ML-DSA.
  *
  * Techniques implemented:
  *   1. Bit-Interleaving (18-instr pkhbt/pkhtb + 4x swapmove, pipelined ldrb)
  *   2. Half-Plane Processing (25 true-even words, then 25 true-odd words)
  *   3. Round-Invariant Fixed-Point Lazy Rotation (0 explicit RORs/round)
  *   4. Early Parity (fused theta_c inside chi, eliminating 23*50 loads)
- *   5. Maximum 16-bit Thumb-2 density inside .Lround + 16-byte Flash line alignment
- *      (zero FPU spills, optimal per-row chi schedule for 16-bit bics/eors, 6B Iota)
- *   6. Persistent IR sponge helpers (absorb/squeeze convert only rate lanes)
+ *   5. D[0..9] in FPU s5..s14 + Ce[0..4] in s0..s4 (1-cycle vmov, 0 SRAM D-reloads)
+ *      + grouped 5-load bursts + lr post-inc Iota (only 248 B stack!)
+ *   6. Full Persistent IR sponge API (absorb/squeeze/xor_lane/squeeze_lane)
  *
- * Fixed-point 16-bit Thumb hits/round: 14 (A^D=8, chi=4, bics=2)
  * Single rolled round body (no round unrolling), strictly constant-time.
  */
 
     .syntax unified
     .cpu cortex-m4
+    .fpu fpv4-sp-d16
     .thumb
 
 .macro swapmove a, b, t, mask, n
@@ -48,20 +48,20 @@
     .balign 4
 KeccakF1600_StatePermute_ir:
     push    {r4-r11, lr}
-    sub     sp, #272
-    add     r1, sp, #72
+    sub     sp, #212
+    add     r1, sp, #12
     bl      .Lpermute_ir_body
-    add     sp, #272
+    add     sp, #212
     pop     {r4-r11, pc}
     .size KeccakF1600_StatePermute_ir, . - KeccakF1600_StatePermute_ir
 
     .balign 4
 .Lpermute_ir_body:
-    str     lr, [sp, #68]
+    str     lr, [sp, #8]
     adr     lr, .Lrc_ir
     add     r2, lr, #192
-    str     r2, [sp, #60]
-    /* Round-0 initial column parities: Ce[0..4] -> [sp+40..56], Co[0..4] -> r8..r12 */
+    str     r2, [sp, #0]
+    /* Round-0 initial column parities: Ce[0..4] -> s0..s4, Co[0..4] -> r8..r12 */
     ldr     r2, [r0, #0]
     ldr     r3, [r0, #4]
     ldr     r4, [r0, #8]
@@ -107,11 +107,11 @@ KeccakF1600_StatePermute_ir:
     eor     r4, r4, r9, ror #22
     eor     r5, r5, r10, ror #21
     eor     r6, r6, r11, ror #21
-    str     r2, [sp, #40]
-    str     r3, [sp, #44]
-    str     r4, [sp, #48]
-    str     r5, [sp, #52]
-    str     r6, [sp, #56]
+    vmov    s0, r2
+    vmov    s1, r3
+    vmov    s2, r4
+    vmov    s3, r5
+    vmov    s4, r6
     ldr     r8, [r0, #100]
     ldr     r9, [r0, #104]
     ldr     r10, [r0, #108]
@@ -160,48 +160,48 @@ KeccakF1600_StatePermute_ir:
 
     .balign 16
 .Lround:
-    /* Theta_d: Ce[0..4] from [sp+40..56] -> r2..r6 (16-bit); Co[0..4] in r8..r12 */
-    ldr     r2, [sp, #40]
-    ldr     r3, [sp, #44]
-    ldr     r4, [sp, #48]
-    ldr     r5, [sp, #52]
-    ldr     r6, [sp, #56]
+    /* Theta_d: Ce[0..4] from s0..s4 -> r2..r6; Co[0..4] in r8..r12; D -> s5..s14 */
+    vmov    r2, s0
+    vmov    r3, s1
+    vmov    r4, s2
+    vmov    r5, s3
+    vmov    r6, s4
     eor     r7, r6, r9, ror #21
-    str     r7, [sp, #0]
+    vmov    s5, r7
     eor     r7, r10, r2, ror #10
-    str     r7, [sp, #4]
+    vmov    s6, r7
     eor     r7, r3, r11, ror #29
-    str     r7, [sp, #8]
+    vmov    s7, r7
     eor     r7, r4, r12, ror #9
-    str     r7, [sp, #12]
+    vmov    s8, r7
     eor     r7, r5, r8, ror #9
-    str     r7, [sp, #16]
+    vmov    s9, r7
     eor     r7, r12, r3, ror #2
-    str     r7, [sp, #20]
+    vmov    s10, r7
     eor     r7, r4, r8, ror #10
-    str     r7, [sp, #24]
+    vmov    s11, r7
     eor     r7, r9, r5, ror #10
-    str     r7, [sp, #28]
+    vmov    s12, r7
     eor     r7, r10, r6, ror #9
-    str     r7, [sp, #32]
+    vmov    s13, r7
     eor     r7, r11, r2, ror #22
-    str     r7, [sp, #36]
+    vmov    s14, r7
 
-    /* Half-Pass (Even): B0..B4 in r2..r6, scratch r7, C_next in r8..r12 */
+    /* Half-Pass (Even): grouped 5x ldr burst + 1-cyc vmov D + chi + Early Parity */
     ldr     r2, [r0, #0]
-    ldr     r7, [sp, #0]
     ldr     r3, [r0, #24]
-    eors    r2, r2, r7
-    ldr     r7, [sp, #4]
     ldr     r4, [r0, #148]
-    eors    r3, r3, r7
-    ldr     r7, [sp, #28]
     ldr     r5, [r0, #172]
-    eor     r4, r7, r4, ror #30
-    ldr     r7, [sp, #32]
     ldr     r6, [r0, #96]
+    vmov    r7, s5
+    eors    r2, r2, r7
+    vmov    r7, s6
+    eors    r3, r3, r7
+    vmov    r7, s12
+    eor     r4, r7, r4, ror #30
+    vmov    r7, s13
     eor     r5, r7, r5, ror #14
-    ldr     r7, [sp, #16]
+    vmov    r7, s9
     eor     r6, r7, r6, ror #21
     bic     r7, r5, r4, ror #20
     eor     r7, r7, r3, ror #20
@@ -226,19 +226,19 @@ KeccakF1600_StatePermute_ir:
     str     r4, [r1, #0]
     mov     r8, r4
     ldr     r2, [r0, #12]
-    ldr     r7, [sp, #12]
     ldr     r3, [r0, #36]
-    eors    r2, r2, r7
-    ldr     r7, [sp, #16]
     ldr     r4, [r0, #140]
-    eor     r3, r7, r3, ror #23
-    ldr     r7, [sp, #20]
     ldr     r5, [r0, #164]
-    eor     r4, r7, r4, ror #12
-    ldr     r7, [sp, #24]
     ldr     r6, [r0, #188]
+    vmov    r7, s8
+    eors    r2, r2, r7
+    vmov    r7, s9
+    eor     r3, r7, r3, ror #23
+    vmov    r7, s10
+    eor     r4, r7, r4, ror #12
+    vmov    r7, s11
     eor     r5, r7, r5, ror #24
-    ldr     r7, [sp, #28]
+    vmov    r7, s12
     eor     r6, r7, r6, ror #23
     bic     r7, r4, r3, ror #14
     eor     r7, r2, r7, ror #22
@@ -261,19 +261,19 @@ KeccakF1600_StatePermute_ir:
     str     r7, [r1, #36]
     eor     r12, r12, r7, ror #23
     ldr     r2, [r0, #104]
-    ldr     r7, [sp, #24]
     ldr     r3, [r0, #28]
-    eor     r2, r7, r2, ror #22
-    ldr     r7, [sp, #8]
     ldr     r4, [r0, #152]
-    eor     r3, r7, r3, ror #28
-    ldr     r7, [sp, #32]
     ldr     r5, [r0, #76]
-    eor     r4, r7, r4, ror #15
-    ldr     r7, [sp, #16]
     ldr     r6, [r0, #80]
+    vmov    r7, s11
+    eor     r2, r7, r2, ror #22
+    vmov    r7, s7
+    eor     r3, r7, r3, ror #28
+    vmov    r7, s13
+    eor     r4, r7, r4, ror #15
+    vmov    r7, s9
     eor     r5, r7, r5, ror #4
-    ldr     r7, [sp, #0]
+    vmov    r7, s5
     eor     r6, r7, r6, ror #13
     bic     r7, r4, r3, ror #31
     eor     r7, r2, r7, ror #11
@@ -296,19 +296,19 @@ KeccakF1600_StatePermute_ir:
     str     r7, [r1, #56]
     eor     r12, r12, r7, ror #23
     ldr     r2, [r0, #116]
-    ldr     r7, [sp, #36]
     ldr     r3, [r0, #20]
-    eors    r2, r2, r7
-    ldr     r7, [sp, #0]
     ldr     r4, [r0, #44]
-    eor     r3, r7, r3, ror #18
-    ldr     r7, [sp, #4]
     ldr     r5, [r0, #168]
-    eor     r4, r7, r4, ror #19
-    ldr     r7, [sp, #28]
     ldr     r6, [r0, #92]
+    vmov    r7, s14
+    eors    r2, r2, r7
+    vmov    r7, s5
+    eor     r3, r7, r3, ror #18
+    vmov    r7, s6
+    eor     r4, r7, r4, ror #19
+    vmov    r7, s12
     eor     r5, r7, r5, ror #5
-    ldr     r7, [sp, #12]
+    vmov    r7, s8
     eor     r6, r7, r6, ror #21
     bic     r7, r4, r3, ror #29
     eor     r7, r2, r7, ror #21
@@ -331,62 +331,62 @@ KeccakF1600_StatePermute_ir:
     str     r7, [r1, #76]
     eor     r12, r12, r7, ror #4
     ldr     r2, [r0, #8]
-    ldr     r7, [sp, #8]
     ldr     r3, [r0, #132]
-    eor     r2, r7, r2, ror #20
-    ldr     r7, [sp, #32]
     ldr     r4, [r0, #156]
-    eor     r3, r7, r3, ror #9
-    ldr     r7, [sp, #36]
     ldr     r5, [r0, #160]
-    eor     r4, r7, r4, ror #23
-    ldr     r7, [sp, #20]
     ldr     r6, [r0, #84]
+    vmov    r7, s7
+    eor     r2, r7, r2, ror #20
+    vmov    r7, s13
+    eor     r3, r7, r3, ror #9
+    vmov    r7, s14
+    eor     r4, r7, r4, ror #23
+    vmov    r7, s10
     eor     r5, r7, r5, ror #9
-    ldr     r7, [sp, #4]
+    vmov    r7, s6
     eor     r6, r7, r6, ror #5
     bic     r7, r4, r3, ror #5
     eor     r7, r2, r7, ror #9
     str     r7, [r1, #80]
-    eor     r7, r8, r7, ror #13
-    str     r7, [sp, #40]
+    eor     r8, r8, r7, ror #13
+    vmov    s0, r8
     bic     r7, r5, r4, ror #1
     eor     r7, r3, r7, ror #26
     str     r7, [r1, #84]
-    eor     r7, r9, r7, ror #15
-    str     r7, [sp, #44]
+    eor     r9, r9, r7, ror #15
+    vmov    s1, r9
     bic     r7, r2, r6, ror #8
     eor     r7, r5, r7, ror #24
     str     r7, [r1, #92]
-    eor     r7, r11, r7, ror #21
-    str     r7, [sp, #52]
+    eor     r11, r11, r7, ror #21
+    vmov    s3, r11
     bic     r7, r3, r2, ror #18
     eor     r7, r6, r7, ror #6
     str     r7, [r1, #96]
-    eor     r7, r12, r7, ror #21
-    str     r7, [sp, #56]
+    eor     r12, r12, r7, ror #21
+    vmov    s4, r12
     bics    r6, r6, r5
     eor     r7, r4, r6, ror #31
     str     r7, [r1, #88]
-    eor     r7, r10, r7, ror #22
-    str     r7, [sp, #48]
+    eor     r10, r10, r7, ror #22
+    vmov    s2, r10
 
-    /* Half-Pass (Odd): B0..B4 in r2..r6, scratch r7, C_next in r8..r12 */
+    /* Half-Pass (Odd): grouped 5x ldr burst + 1-cyc vmov D + chi + Early Parity */
     adds    r1, r1, #100
     ldr     r2, [r0, #100]
-    ldr     r7, [sp, #20]
     ldr     r3, [r0, #124]
-    eors    r2, r2, r7
-    ldr     r7, [sp, #24]
     ldr     r4, [r0, #48]
-    eors    r3, r3, r7
-    ldr     r7, [sp, #8]
     ldr     r5, [r0, #72]
-    eor     r4, r7, r4, ror #30
-    ldr     r7, [sp, #12]
     ldr     r6, [r0, #196]
+    vmov    r7, s10
+    eors    r2, r2, r7
+    vmov    r7, s11
+    eors    r3, r3, r7
+    vmov    r7, s7
+    eor     r4, r7, r4, ror #30
+    vmov    r7, s8
     eor     r5, r7, r5, ror #14
-    ldr     r7, [sp, #36]
+    vmov    r7, s14
     eor     r6, r7, r6, ror #21
     bic     r7, r5, r4, ror #1
     eor     r7, r7, r3, ror #20
@@ -411,19 +411,19 @@ KeccakF1600_StatePermute_ir:
     str     r7, [r1, #0]
     mov     r8, r7
     ldr     r2, [r0, #112]
-    ldr     r7, [sp, #32]
     ldr     r3, [r0, #136]
-    eor     r2, r7, r2, ror #19
-    ldr     r7, [sp, #36]
     ldr     r4, [r0, #40]
-    eor     r3, r7, r3, ror #4
-    ldr     r7, [sp, #0]
     ldr     r5, [r0, #64]
-    eor     r4, r7, r4, ror #31
-    ldr     r7, [sp, #4]
     ldr     r6, [r0, #88]
+    vmov    r7, s13
+    eor     r2, r7, r2, ror #19
+    vmov    r7, s14
+    eor     r3, r7, r3, ror #4
+    vmov    r7, s5
+    eor     r4, r7, r4, ror #31
+    vmov    r7, s6
     eor     r5, r7, r5, ror #24
-    ldr     r7, [sp, #8]
+    vmov    r7, s7
     eor     r6, r7, r6, ror #10
     bic     r7, r4, r3, ror #1
     eor     r7, r2, r7, ror #22
@@ -446,19 +446,19 @@ KeccakF1600_StatePermute_ir:
     str     r7, [r1, #36]
     eor     r12, r12, r7, ror #4
     ldr     r2, [r0, #4]
-    ldr     r7, [sp, #4]
     ldr     r3, [r0, #128]
-    eor     r2, r7, r2, ror #22
-    ldr     r7, [sp, #28]
     ldr     r4, [r0, #52]
-    eor     r3, r7, r3, ror #9
-    ldr     r7, [sp, #12]
     ldr     r5, [r0, #176]
-    eor     r4, r7, r4, ror #28
-    ldr     r7, [sp, #36]
     ldr     r6, [r0, #180]
+    vmov    r7, s6
+    eor     r2, r7, r2, ror #22
+    vmov    r7, s12
+    eor     r3, r7, r3, ror #9
+    vmov    r7, s8
+    eor     r4, r7, r4, ror #28
+    vmov    r7, s14
     eor     r5, r7, r5, ror #17
-    ldr     r7, [sp, #20]
+    vmov    r7, s10
     eor     r6, r7, r6, ror #13
     bic     r7, r4, r3, ror #31
     eor     r7, r2, r7, ror #30
@@ -481,19 +481,19 @@ KeccakF1600_StatePermute_ir:
     str     r7, [r1, #56]
     eor     r12, r12, r7, ror #23
     ldr     r2, [r0, #16]
-    ldr     r7, [sp, #16]
     ldr     r3, [r0, #120]
-    eors    r2, r2, r7
-    ldr     r7, [sp, #20]
     ldr     r4, [r0, #144]
-    eor     r3, r7, r3, ror #31
-    ldr     r7, [sp, #24]
     ldr     r5, [r0, #68]
-    eor     r4, r7, r4, ror #19
-    ldr     r7, [sp, #8]
     ldr     r6, [r0, #192]
+    vmov    r7, s9
+    eors    r2, r2, r7
+    vmov    r7, s10
+    eor     r3, r7, r3, ror #31
+    vmov    r7, s11
+    eor     r4, r7, r4, ror #19
+    vmov    r7, s7
     eor     r5, r7, r5, ror #5
-    ldr     r7, [sp, #32]
+    vmov    r7, s13
     eors    r6, r6, r7
     bic     r7, r4, r3, ror #29
     eor     r7, r2, r7, ror #8
@@ -516,19 +516,19 @@ KeccakF1600_StatePermute_ir:
     str     r7, [r1, #76]
     eor     r12, r12, r7, ror #17
     ldr     r2, [r0, #108]
-    ldr     r7, [sp, #28]
     ldr     r3, [r0, #32]
-    eor     r2, r7, r2, ror #1
-    ldr     r7, [sp, #12]
     ldr     r4, [r0, #56]
-    eor     r3, r7, r3, ror #9
-    ldr     r7, [sp, #16]
     ldr     r5, [r0, #60]
-    eor     r4, r7, r4, ror #23
-    ldr     r7, [sp, #0]
     ldr     r6, [r0, #184]
+    vmov    r7, s12
+    eor     r2, r7, r2, ror #1
+    vmov    r7, s8
+    eor     r3, r7, r3, ror #9
+    vmov    r7, s9
+    eor     r4, r7, r4, ror #23
+    vmov    r7, s5
     eor     r5, r7, r5, ror #28
-    ldr     r7, [sp, #24]
+    vmov    r7, s11
     eor     r6, r7, r6, ror #5
     bic     r7, r4, r3, ror #24
     eor     r7, r2, r7, ror #22
@@ -555,19 +555,19 @@ KeccakF1600_StatePermute_ir:
     mov     r7, r0
     sub     r0, r1, #100
     mov     r1, r7
-    ldr     r2, [sp, #60]
+    ldr     r2, [sp, #0]
     cmp     lr, r2
     bne     .Lround
-    ldr     pc, [sp, #68]
+    ldr     pc, [sp, #8]
 
     .global KeccakF1600_StatePermute
     .type KeccakF1600_StatePermute, %function
     .balign 4
 KeccakF1600_StatePermute:
     push    {r4-r11, lr}
-    sub     sp, #272
-    str     r0, [sp, #64]
-    add     r1, sp, #72
+    sub     sp, #212
+    str     r0, [sp, #4]
+    add     r1, sp, #12
     adr     r2, .Lrot_fe
     adr     r3, .Lrot_fo
     movs    r4, #25
@@ -585,12 +585,12 @@ KeccakF1600_StatePermute:
     subs    r4, r4, #1
     bne     .Lto_ir
 
-    add     r0, sp, #72
-    ldr     r1, [sp, #64]
+    add     r0, sp, #12
+    ldr     r1, [sp, #4]
     bl      .Lpermute_ir_body
 
-    add     r0, sp, #72
-    ldr     r1, [sp, #64]
+    add     r0, sp, #12
+    ldr     r1, [sp, #4]
     adr     r2, .Lrot_fe_inv
     adr     r3, .Lrot_fo_inv
     movs    r4, #25
@@ -608,7 +608,7 @@ KeccakF1600_StatePermute:
     subs    r4, r4, #1
     bne     .Lfrom_ir
 
-    add     sp, #272
+    add     sp, #212
     pop     {r4-r11, pc}
     .size KeccakF1600_StatePermute, . - KeccakF1600_StatePermute
 
@@ -663,6 +663,48 @@ keccak_squeeze_lanes_ir:
     bne     .Lsqz_loop
     pop     {r4-r11, pc}
     .size keccak_squeeze_lanes_ir, . - keccak_squeeze_lanes_ir
+
+    .global keccak_xor_lane_ir
+    .type keccak_xor_lane_ir, %function
+    .balign 4
+keccak_xor_lane_ir:
+    push    {r4-r7, lr}
+    interleave18 r2, r3, r4, r5, r6
+    adr     r6, .Lrot_fe
+    ldrb    r6, [r6, r1]
+    ror     r4, r4, r6
+    ldr     r7, [r0, r1, lsl #2]
+    eor     r7, r7, r4
+    str     r7, [r0, r1, lsl #2]
+    adr     r6, .Lrot_fo
+    ldrb    r6, [r6, r1]
+    ror     r5, r5, r6
+    adds    r0, r0, #100
+    ldr     r7, [r0, r1, lsl #2]
+    eor     r7, r7, r5
+    str     r7, [r0, r1, lsl #2]
+    pop     {r4-r7, pc}
+    .size keccak_xor_lane_ir, . - keccak_xor_lane_ir
+
+    .global keccak_squeeze_lane_ir
+    .type keccak_squeeze_lane_ir, %function
+    .balign 4
+keccak_squeeze_lane_ir:
+    push    {r4-r7, lr}
+    ldr     r4, [r1, r2, lsl #2]
+    adds    r1, r1, #100
+    ldr     r5, [r1, r2, lsl #2]
+    adr     r6, .Lrot_fe_inv
+    ldrb    r6, [r6, r2]
+    ror     r4, r4, r6
+    adr     r6, .Lrot_fo_inv
+    ldrb    r6, [r6, r2]
+    ror     r5, r5, r6
+    deinterleave18 r4, r5, r6, r7, r3
+    str     r6, [r0]
+    str     r7, [r0, #4]
+    pop     {r4-r7, pc}
+    .size keccak_squeeze_lane_ir, . - keccak_squeeze_lane_ir
 
     .balign 4
 .Lrc_ir:

@@ -94,6 +94,7 @@ void poly_uniform_pointwise_acc_montgomery(poly *acc,
                                            const uint8_t rho[SEEDBYTES],
                                            uint16_t nonce,
                                            keccak_state *st,
+                                           uint32_t buf42[SHAKE128_RATE / 4],
                                            int init);
 
 #define poly_uniform_eta_stream DILITHIUM_NAMESPACE(poly_uniform_eta_stream)
