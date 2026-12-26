@@ -1,0 +1,7 @@
+{
+  "tag": "01-m1-asm-core",
+  "date": "2026-12-06",
+  "commit": "3e5740e",
+  "platform": "stm32",
+  "note": "Part A complete (bit-interleaved Keccak-f[1600]) + Part B Milestone 1 (Keccak ASM reuse, 4 poly ASM funcs, constant-time)"
+}
