@@ -33,7 +33,7 @@ def git_short_rev() -> str:
             ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, text=True
         ).strip()
         dirty = subprocess.check_output(
-            ["git", "status", "--porcelain"], cwd=ROOT, text=True
+            ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True
         ).strip()
         return f"{out}-dirty" if dirty else out
     except Exception:
@@ -80,9 +80,11 @@ def capture_stm32(bin_path: Path, port: str, baud: int, timeout: int) -> str:
         if attempt == 0:
             print("\n[WARN] Retrying reset/capture on serial port...", file=sys.stderr)
 
-    # Strip leading reset glitch characters before the first header line if present
-    idx = buf.find("=== ")
-    if 0 < idx < 32:
+    # Strip any pre-reset output or leading reset glitch before the clean Test 1 banner
+    idx = buf.rfind("=== Test 1:")
+    if idx < 0:
+        idx = buf.find("=== ")
+    if idx > 0:
         buf = buf[idx:]
     if "*** ALL GOOD ***" not in buf:
         print("\n[WARN] '*** ALL GOOD ***' not seen in serial output.", file=sys.stderr)

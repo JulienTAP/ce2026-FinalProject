@@ -1,0 +1,7 @@
+{
+  "tag": "02-partA-lazy-keccak",
+  "date": "2026-12-26",
+  "commit": "613bb46",
+  "platform": "stm32",
+  "note": "Half-plane + fixed-point lazy rotation (0 ror) + early parity + persistent IR sponge"
+}
