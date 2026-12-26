@@ -1,0 +1,7 @@
+{
+  "tag": "04-mldsa-speed-4kstack",
+  "date": "2026-12-26",
+  "commit": "2ec68f1",
+  "platform": "stm32",
+  "note": "24MHz FPU Keccak IR sponge + ASM 3w->4c rej_uniform MAC + ASM sparse mul + fast pointwise (<4 KiB stack)"
+}
