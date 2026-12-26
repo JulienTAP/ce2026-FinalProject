@@ -1,0 +1,7 @@
+{
+  "tag": "03-mldsa-streaming",
+  "date": "2026-12-26",
+  "commit": "8a88d9a",
+  "platform": "stm32",
+  "note": "2-poly streaming A + sig_z y-cache (0 B stack) + lazy-rot Keccak ASM (<4 KiB stack)"
+}
