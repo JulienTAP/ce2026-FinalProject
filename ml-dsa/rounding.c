@@ -65,10 +65,14 @@ int32_t decompose(int32_t *a0, int32_t a) {
 * Returns 1 if overflow.
 **************************************************/
 unsigned int make_hint(int32_t a0, int32_t a1) {
-  if(a0 > GAMMA2 || a0 < -GAMMA2 || (a0 == -GAMMA2 && a1 != 0))
-    return 1;
-
-  return 0;
+  /* Branchless constant-time equivalent of:
+   * a0 > GAMMA2 || a0 < -GAMMA2 || (a0 == -GAMMA2 && a1 != 0) */
+  uint32_t c1 = (uint32_t)(GAMMA2 - a0) >> 31;
+  uint32_t c2 = (uint32_t)(a0 + GAMMA2) >> 31;
+  uint32_t x  = (uint32_t)(a0 + GAMMA2);
+  uint32_t eq = ((x | (0U - x)) >> 31) ^ 1U;
+  uint32_t nz = ((uint32_t)a1 | (0U - (uint32_t)a1)) >> 31;
+  return (unsigned int)(c1 | c2 | (eq & nz));
 }
 
 /*************************************************

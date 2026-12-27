@@ -5,6 +5,7 @@
 #include "packing.h"
 #include "polyvec.h"
 #include "poly.h"
+#include "rounding.h"
 #include "randombytes.h"
 #include "symmetric.h"
 #include "fips202.h"
@@ -24,47 +25,68 @@
 **************************************************/
 int crypto_sign_keypair_internal(uint8_t *pk, uint8_t *sk,
                                 const uint8_t seed[SEEDBYTES]) {
-  uint8_t seedbuf[2*SEEDBYTES + CRHBYTES];
-  uint8_t tr[TRBYTES];
-  const uint8_t *rho, *rhoprime, *key;
-  polyvecl mat[K];
-  polyvecl s1, s1hat;
-  polyveck s2, t1, t0;
+  struct {
+    union {
+      poly p0;
+      uint8_t seedbuf[2*SEEDBYTES + CRHBYTES];
+    } u0;
+    poly p1;
+    keccak_state st;
+    uint32_t buf42[SHAKE128_RATE / 4];
+    uint8_t rhoprime[CRHBYTES];
+  } ws;
+  unsigned int i, j;
+  uint8_t *sk_key = sk + SEEDBYTES;
+  uint8_t *sk_tr  = sk_key + SEEDBYTES;
+  uint8_t *sk_s1  = sk_tr + TRBYTES;
+  uint8_t *sk_s2  = sk_s1 + L*POLYETA_PACKEDBYTES;
+  uint8_t *sk_t0  = sk_s2 + K*POLYETA_PACKEDBYTES;
 
-  /* Use provided seed instead of random bytes */
-  memcpy(seedbuf, seed, SEEDBYTES);
-  seedbuf[SEEDBYTES+0] = K;
-  seedbuf[SEEDBYTES+1] = L;
-  shake256(seedbuf, 2*SEEDBYTES + CRHBYTES, seedbuf, SEEDBYTES+2);
-  rho = seedbuf;
-  rhoprime = rho + SEEDBYTES;
-  key = rhoprime + CRHBYTES;
+  /* Expand seed || K || L into rho, rhoprime, key */
+  memcpy(ws.u0.seedbuf, seed, SEEDBYTES);
+  ws.u0.seedbuf[SEEDBYTES+0] = K;
+  ws.u0.seedbuf[SEEDBYTES+1] = L;
+  shake256_absorb_once(&ws.st, ws.u0.seedbuf, SEEDBYTES + 2);
+  shake256_squeeze(ws.u0.seedbuf, 2*SEEDBYTES + CRHBYTES, &ws.st);
 
-  /* Expand matrix */
-  polyvec_matrix_expand(mat, rho);
+  memcpy(pk, ws.u0.seedbuf, SEEDBYTES);
+  memcpy(sk, ws.u0.seedbuf, SEEDBYTES);
+  memcpy(ws.rhoprime, ws.u0.seedbuf + SEEDBYTES, CRHBYTES);
+  memcpy(sk_key, ws.u0.seedbuf + SEEDBYTES + CRHBYTES, SEEDBYTES);
 
-  /* Sample short vectors s1 and s2 */
-  polyvecl_uniform_eta(&s1, rhoprime, 0);
-  polyveck_uniform_eta(&s2, rhoprime, L);
+  /* Sample s1 and pack directly into sk */
+  for(j = 0; j < L; ++j) {
+    poly_uniform_eta_stream(&ws.p1, ws.rhoprime, (uint16_t)j, &ws.st);
+    polyeta_pack(sk_s1 + j*POLYETA_PACKEDBYTES, &ws.p1);
+  }
 
-  /* Matrix-vector multiplication */
-  s1hat = s1;
-  polyvecl_ntt(&s1hat);
-  polyvec_matrix_pointwise_montgomery(&t1, mat, &s1hat);
-  polyveck_reduce(&t1);
-  polyveck_invntt_tomont(&t1);
+  /* Matrix-vector multiplication streamed row-by-row */
+  for(i = 0; i < K; ++i) {
+    for(j = 0; j < L; ++j) {
+      polyeta_unpack(&ws.p1, sk_s1 + j*POLYETA_PACKEDBYTES);
+      poly_ntt(&ws.p1);
+      poly_uniform_pointwise_acc_montgomery(&ws.u0.p0, &ws.p1, pk,
+                                            (uint16_t)((i << 8) + j),
+                                            &ws.st, ws.buf42, j == 0);
+    }
+    poly_reduce(&ws.u0.p0);
+    poly_invntt_tomont(&ws.u0.p0);
 
-  /* Add error vector s2 */
-  polyveck_add(&t1, &t1, &s2);
+    /* Sample s2[i], pack into sk, add to t[i], and split t1[i] / t0[i] */
+    poly_uniform_eta_stream(&ws.p1, ws.rhoprime, (uint16_t)(L + i), &ws.st);
+    polyeta_pack(sk_s2 + i*POLYETA_PACKEDBYTES, &ws.p1);
 
-  /* Extract t1 and write public key */
-  polyveck_caddq(&t1);
-  polyveck_power2round(&t1, &t0, &t1);
-  pack_pk(pk, rho, &t1);
+    poly_add(&ws.u0.p0, &ws.u0.p0, &ws.p1);
+    poly_caddq(&ws.u0.p0);
+    poly_power2round(&ws.p1, &ws.u0.p0, &ws.u0.p0);
 
-  /* Compute H(rho, t1) and write secret key */
-  shake256(tr, TRBYTES, pk, CRYPTO_PUBLICKEYBYTES);
-  pack_sk(sk, rho, tr, key, &t0, &s1, &s2);
+    polyt1_pack(pk + SEEDBYTES + i*POLYT1_PACKEDBYTES, &ws.p1);
+    polyt0_pack(sk_t0 + i*POLYT0_PACKEDBYTES, &ws.u0.p0);
+  }
+
+  /* Compute H(rho, t1) directly into sk */
+  shake256_absorb_once(&ws.st, pk, CRYPTO_PUBLICKEYBYTES);
+  shake256_squeeze(sk_tr, TRBYTES, &ws.st);
 
   return 0;
 }
@@ -115,99 +137,140 @@ int crypto_sign_signature_internal(uint8_t *sig,
                                    const uint8_t rnd[RNDBYTES],
                                    const uint8_t *sk)
 {
-  unsigned int n;
-  uint8_t seedbuf[2*SEEDBYTES + TRBYTES + 2*CRHBYTES];
-  uint8_t *rho, *tr, *key, *mu, *rhoprime;
+  struct {
+    poly p0;
+    poly p1;
+    keccak_state st;
+    uint8_t w0_all[K][POLYW0_PACKEDBYTES];
+    uint8_t w1_all[K][POLYW1_PACKEDBYTES];
+    union {
+      uint32_t buf42[SHAKE128_RATE / 4];
+      uint8_t h_bits[K * (N / 8)];
+    } u;
+    uint8_t mu[CRHBYTES];
+    uint8_t rhoprime[CRHBYTES];
+  } ws;
+  unsigned int i, j, k, n;
   uint16_t nonce = 0;
-  polyvecl mat[K], s1, y, z;
-  polyveck t0, s2, w1, w0, h;
-  poly cp;
-  keccak_state state;
-
-  rho = seedbuf;
-  tr = rho + SEEDBYTES;
-  key = tr + TRBYTES;
-  mu = key + SEEDBYTES;
-  rhoprime = mu + CRHBYTES;
-  unpack_sk(rho, tr, key, &t0, &s1, &s2, sk);
+  uint16_t y_nonce;
+  const uint8_t *rho   = sk;
+  const uint8_t *key   = rho + SEEDBYTES;
+  const uint8_t *tr    = key + SEEDBYTES;
+  const uint8_t *sk_s1 = tr + TRBYTES;
+  const uint8_t *sk_s2 = sk_s1 + L*POLYETA_PACKEDBYTES;
+  const uint8_t *sk_t0 = sk_s2 + K*POLYETA_PACKEDBYTES;
+  uint8_t *sig_z = sig + CTILDEBYTES;
+  uint8_t *sig_h = sig_z + L*POLYZ_PACKEDBYTES;
+  unsigned int fail;
 
   /* Compute mu = CRH(tr, pre, msg) */
-  shake256_init(&state);
-  shake256_absorb(&state, tr, TRBYTES);
-  shake256_absorb(&state, pre, prelen);
-  shake256_absorb(&state, m, mlen);
-  shake256_finalize(&state);
-  shake256_squeeze(mu, CRHBYTES, &state);
+  shake256_init(&ws.st);
+  shake256_absorb(&ws.st, tr, TRBYTES);
+  shake256_absorb(&ws.st, pre, prelen);
+  shake256_absorb(&ws.st, m, mlen);
+  shake256_finalize(&ws.st);
+  shake256_squeeze(ws.mu, CRHBYTES, &ws.st);
 
   /* Compute rhoprime = CRH(key, rnd, mu) */
-  shake256_init(&state);
-  shake256_absorb(&state, key, SEEDBYTES);
-  shake256_absorb(&state, rnd, RNDBYTES);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(rhoprime, CRHBYTES, &state);
-
-  /* Expand matrix and transform vectors */
-  polyvec_matrix_expand(mat, rho);
-  polyvecl_ntt(&s1);
-  polyveck_ntt(&s2);
-  polyveck_ntt(&t0);
+  shake256_init(&ws.st);
+  shake256_absorb(&ws.st, key, SEEDBYTES);
+  shake256_absorb(&ws.st, rnd, RNDBYTES);
+  shake256_absorb(&ws.st, ws.mu, CRHBYTES);
+  shake256_finalize(&ws.st);
+  shake256_squeeze(ws.rhoprime, CRHBYTES, &ws.st);
 
 rej:
-  /* Sample intermediate vector y */
-  polyvecl_uniform_gamma1(&y, rhoprime, nonce++);
+  y_nonce = nonce++;
 
-  /* Matrix-vector multiplication */
-  z = y;
-  polyvecl_ntt(&z);
-  polyvec_matrix_pointwise_montgomery(&w1, mat, &z);
-  polyveck_reduce(&w1);
-  polyveck_invntt_tomont(&w1);
+  /* Phase 1 (single pass over A*y): sample y[0..L-1] ONCE (cached packed in sig_z),
+   * stream w_i = (Ay)_i, and pack compact 19-bit w0_all[i] + 4-bit w1_all[i] */
+  for(i = 0; i < K; ++i) {
+    for(j = 0; j < L; ++j) {
+      if(i == 0) {
+        poly_uniform_gamma1_stream(&ws.p1, ws.rhoprime,
+                                   (uint16_t)(L*y_nonce + j), &ws.st);
+        polyz_pack(sig_z + j*POLYZ_PACKEDBYTES, &ws.p1);
+      } else {
+        polyz_unpack(&ws.p1, sig_z + j*POLYZ_PACKEDBYTES);
+      }
+      poly_ntt(&ws.p1);
+      poly_uniform_pointwise_acc_montgomery(&ws.p0, &ws.p1, rho,
+                                            (uint16_t)((i << 8) + j),
+                                            &ws.st, ws.u.buf42, j == 0);
+    }
+    poly_reduce(&ws.p0);
+    poly_invntt_tomont(&ws.p0);
+    poly_caddq(&ws.p0);
+    poly_decompose_pack_w0_w1(ws.w0_all[i], ws.w1_all[i], &ws.p0);
+  }
 
-  /* Decompose w and call the random oracle */
-  polyveck_caddq(&w1);
-  polyveck_decompose(&w1, &w0, &w1);
-  polyveck_pack_w1(sig, &w1);
+  /* Compute challenge c_tilde = H(mu || w1_all) using ws.st (zero extra keccak_state) */
+  shake256_init(&ws.st);
+  shake256_absorb(&ws.st, ws.mu, CRHBYTES);
+  shake256_absorb(&ws.st, ws.w1_all[0], K * POLYW1_PACKEDBYTES);
+  shake256_finalize(&ws.st);
+  shake256_squeeze(sig, CTILDEBYTES, &ws.st);
 
-  shake256_init(&state);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_absorb(&state, sig, K*POLYW1_PACKEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(sig, CTILDEBYTES, &state);
-  poly_challenge(&cp, sig);
-  poly_ntt(&cp);
-
-  /* Compute z, reject if it reveals secret */
-  polyvecl_pointwise_poly_montgomery(&z, &cp, &s1);
-  polyvecl_invntt_tomont(&z);
-  polyvecl_add(&z, &z, &y);
-  polyvecl_reduce(&z);
-  if(polyvecl_chknorm(&z, GAMMA1 - BETA))
+  /* Phase 2: compute c_hat = NTT(c) ONCE into ws.p0 (reused across Phase 2 & Phase 3!),
+   * compute z = y + c*s1, check norm across all L rows, and pack z in-place into sig_z */
+  poly_challenge_stream(&ws.p0, sig, &ws.st);
+  poly_ntt(&ws.p0);
+  fail = 0;
+  for(j = 0; j < L; ++j) {
+    polyeta_unpack(&ws.p1, sk_s1 + j*POLYETA_PACKEDBYTES);
+    poly_ntt(&ws.p1);
+    poly_pointwise_montgomery(&ws.p1, &ws.p0, &ws.p1);
+    poly_invntt_tomont(&ws.p1);
+    polyz_unpack_add(&ws.p1, sig_z + j*POLYZ_PACKEDBYTES);
+    poly_reduce(&ws.p1);
+    fail |= (unsigned int)poly_chknorm(&ws.p1, GAMMA1 - BETA);
+    polyz_pack(sig_z + j*POLYZ_PACKEDBYTES, &ws.p1);
+  }
+  if(fail)
     goto rej;
 
-  /* Check that subtracting cs2 does not change high bits of w and low bits
-   * do not reveal secret information */
-  polyveck_pointwise_poly_montgomery(&h, &cp, &s2);
-  polyveck_invntt_tomont(&h);
-  polyveck_sub(&w0, &w0, &h);
-  polyveck_reduce(&w0);
-  if(polyveck_chknorm(&w0, GAMMA2 - BETA))
+  /* Phase 3a: check r0 = w0 - c*s2 across all K rows (ws.p0 still holds c_hat!) */
+  fail = 0;
+  for(i = 0; i < K; ++i) {
+    polyeta_unpack(&ws.p1, sk_s2 + i*POLYETA_PACKEDBYTES);
+    poly_ntt(&ws.p1);
+    poly_pointwise_montgomery(&ws.p1, &ws.p0, &ws.p1);
+    poly_invntt_tomont(&ws.p1);
+    fail |= (unsigned int)poly_w0_sub_reduce_chknorm_repack(ws.w0_all[i], &ws.p1,
+                                                            GAMMA2 - BETA);
+  }
+  if(fail)
     goto rej;
 
-  /* Compute hints for w1 */
-  polyveck_pointwise_poly_montgomery(&h, &cp, &t0);
-  polyveck_invntt_tomont(&h);
-  polyveck_reduce(&h);
-  if(polyveck_chknorm(&h, GAMMA2))
+  /* Phase 3b: check c*t0 and build branchless 192 B hint bitmap across all K rows */
+  memset(ws.u.h_bits, 0, sizeof(ws.u.h_bits));
+  fail = 0;
+  n = 0;
+  for(i = 0; i < K; ++i) {
+    polyt0_unpack(&ws.p1, sk_t0 + i*POLYT0_PACKEDBYTES);
+    poly_ntt(&ws.p1);
+    poly_pointwise_montgomery(&ws.p1, &ws.p0, &ws.p1);
+    poly_invntt_tomont(&ws.p1);
+    poly_reduce(&ws.p1);
+    fail |= (unsigned int)poly_chknorm(&ws.p1, GAMMA2);
+    n += poly_make_hint_w0_packed(&ws.u.h_bits[i * (N / 8)],
+                                  ws.w0_all[i], ws.w1_all[i], &ws.p1);
+  }
+  if(fail || n > OMEGA)
     goto rej;
 
-  polyveck_add(&w0, &w0, &h);
-  n = polyveck_make_hint(&h, &w0, &w1);
-  if(n > OMEGA)
-    goto rej;
+  /* Encode accepted public hints h into sig_h */
+  for(i = 0; i < OMEGA + K; ++i)
+    sig_h[i] = 0;
+  k = 0;
+  for(i = 0; i < K; ++i) {
+    for(j = 0; j < N; ++j) {
+      if((ws.u.h_bits[i * (N / 8) + (j >> 3)] >> (j & 7U)) & 1U)
+        sig_h[k++] = (uint8_t)j;
+    }
+    sig_h[OMEGA + i] = (uint8_t)k;
+  }
 
-  /* Write signature */
-  pack_sig(sig, sig, &z, &h);
   *siglen = CRYPTO_BYTES;
   return 0;
 }
@@ -318,65 +381,108 @@ int crypto_sign_verify_internal(const uint8_t *sig,
                                 size_t prelen,
                                 const uint8_t *pk)
 {
-  unsigned int i;
-  uint8_t buf[K*POLYW1_PACKEDBYTES];
-  uint8_t rho[SEEDBYTES];
-  uint8_t mu[CRHBYTES];
-  uint8_t c[CTILDEBYTES];
-  uint8_t c2[CTILDEBYTES];
-  poly cp;
-  polyvecl mat[K], z;
-  polyveck t1, w1, h;
-  keccak_state state;
+  struct {
+    poly p0;
+    poly p1;
+    keccak_state st;
+    keccak_state state_c2;
+    union {
+      uint32_t buf42[SHAKE128_RATE / 4];
+      uint8_t mu[CRHBYTES];
+      uint8_t w1_row[POLYW1_PACKEDBYTES];
+      uint8_t c2[CTILDEBYTES];
+    } u;
+    uint8_t c_pos[TAU];
+    uint64_t c_neg_mask;
+  } ws;
+  unsigned int i, j, k, h_idx, h_end, hint;
+  const uint8_t *sig_z = sig + CTILDEBYTES;
+  const uint8_t *sig_h = sig_z + L*POLYZ_PACKEDBYTES;
 
   if(siglen != CRYPTO_BYTES)
     return -1;
 
-  unpack_pk(rho, &t1, pk);
-  if(unpack_sig(c, &z, &h, sig))
-    return -1;
-  if(polyvecl_chknorm(&z, GAMMA1 - BETA))
-    return -1;
+  /* Validate hint structure directly on sig */
+  k = 0;
+  for(i = 0; i < K; ++i) {
+    if(sig_h[OMEGA + i] < k || sig_h[OMEGA + i] > OMEGA)
+      return -1;
+    for(j = k; j < sig_h[OMEGA + i]; ++j) {
+      if(j > k && sig_h[j] <= sig_h[j - 1])
+        return -1;
+    }
+    k = sig_h[OMEGA + i];
+  }
+  for(j = k; j < OMEGA; ++j) {
+    if(sig_h[j])
+      return -1;
+  }
+
+  /* Check z infinity norm one polynomial at a time */
+  for(j = 0; j < L; ++j) {
+    polyz_unpack(&ws.p1, sig_z + j*POLYZ_PACKEDBYTES);
+    if(poly_chknorm(&ws.p1, GAMMA1 - BETA))
+      return -1;
+  }
 
   /* Compute CRH(H(rho, t1), pre, msg) */
-  shake256(mu, TRBYTES, pk, CRYPTO_PUBLICKEYBYTES);
-  shake256_init(&state);
-  shake256_absorb(&state, mu, TRBYTES);
-  shake256_absorb(&state, pre, prelen);
-  shake256_absorb(&state, m, mlen);
-  shake256_finalize(&state);
-  shake256_squeeze(mu, CRHBYTES, &state);
+  shake256_absorb_once(&ws.st, pk, CRYPTO_PUBLICKEYBYTES);
+  shake256_squeeze(ws.u.mu, TRBYTES, &ws.st);
+  shake256_init(&ws.st);
+  shake256_absorb(&ws.st, ws.u.mu, TRBYTES);
+  shake256_absorb(&ws.st, pre, prelen);
+  shake256_absorb(&ws.st, m, mlen);
+  shake256_finalize(&ws.st);
+  shake256_squeeze(ws.u.mu, CRHBYTES, &ws.st);
 
-  /* Matrix-vector multiplication; compute Az - c2^dt1 */
-  poly_challenge(&cp, c);
-  polyvec_matrix_expand(mat, rho);
+  /* Compact challenge representation using p0 as scratch */
+  poly_challenge_compact(ws.c_pos, &ws.c_neg_mask, sig, &ws.st, &ws.p0);
 
-  polyvecl_ntt(&z);
-  polyvec_matrix_pointwise_montgomery(&w1, mat, &z);
+  /* Compute w1' = UseHint(Az - c * 2^D * t1, h) row-by-row */
+  shake256_init(&ws.state_c2);
+  shake256_absorb(&ws.state_c2, ws.u.mu, CRHBYTES);
+  k = 0;
+  for(i = 0; i < K; ++i) {
+    for(j = 0; j < L; ++j) {
+      polyz_unpack(&ws.p1, sig_z + j*POLYZ_PACKEDBYTES);
+      poly_ntt(&ws.p1);
+      poly_uniform_pointwise_acc_montgomery(&ws.p0, &ws.p1, pk,
+                                            (uint16_t)((i << 8) + j),
+                                            &ws.st, ws.u.buf42, j == 0);
+    }
+    poly_reduce(&ws.p0);
+    poly_invntt_tomont(&ws.p0);
 
-  poly_ntt(&cp);
-  polyveck_shiftl(&t1);
-  polyveck_ntt(&t1);
-  polyveck_pointwise_poly_montgomery(&t1, &cp, &t1);
+    polyt1_unpack(&ws.p1, pk + SEEDBYTES + i*POLYT1_PACKEDBYTES);
+    poly_shiftl(&ws.p1);
+    poly_sub_sparse_mul(&ws.p0, &ws.p1, ws.c_pos, ws.c_neg_mask);
 
-  polyveck_sub(&w1, &w1, &t1);
-  polyveck_reduce(&w1);
-  polyveck_invntt_tomont(&w1);
+    poly_reduce(&ws.p0);
+    poly_caddq(&ws.p0);
 
-  /* Reconstruct w1 */
-  polyveck_caddq(&w1);
-  polyveck_use_hint(&w1, &w1, &h);
-  polyveck_pack_w1(buf, &w1);
+    h_idx = k;
+    h_end = sig_h[OMEGA + i];
+    for(j = 0; j < N; ++j) {
+      if(h_idx < h_end && sig_h[h_idx] == j) {
+        hint = 1U;
+        h_idx++;
+      } else {
+        hint = 0U;
+      }
+      ws.p0.coeffs[j] = use_hint(ws.p0.coeffs[j], hint);
+    }
+    k = h_end;
 
-  /* Call random oracle and verify challenge */
-  shake256_init(&state);
-  shake256_absorb(&state, mu, CRHBYTES);
-  shake256_absorb(&state, buf, K*POLYW1_PACKEDBYTES);
-  shake256_finalize(&state);
-  shake256_squeeze(c2, CTILDEBYTES, &state);
-  for(i = 0; i < CTILDEBYTES; ++i)
-    if(c[i] != c2[i])
+    polyw1_pack(ws.u.w1_row, &ws.p0);
+    shake256_absorb(&ws.state_c2, ws.u.w1_row, POLYW1_PACKEDBYTES);
+  }
+  shake256_finalize(&ws.state_c2);
+  shake256_squeeze(ws.u.c2, CTILDEBYTES, &ws.state_c2);
+
+  for(i = 0; i < CTILDEBYTES; ++i) {
+    if(sig[i] != ws.u.c2[i])
       return -1;
+  }
 
   return 0;
 }

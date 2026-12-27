@@ -18,14 +18,14 @@ extern uint64_t *tred, *tadd, *tmul, *tround, *tsample, *tpack;
 #endif
 
 /*************************************************
-* Name:        poly_reduce
+* Name:        poly_reduce_c
 *
 * Description: Inplace reduction of all coefficients of polynomial to
 *              representative in [-6283008,6283008].
 *
 * Arguments:   - poly *a: pointer to input/output polynomial
 **************************************************/
-void poly_reduce(poly *a) {
+void poly_reduce_c(poly *a) {
   unsigned int i;
   DBENCH_START();
 
@@ -145,7 +145,7 @@ void poly_invntt_tomont(poly *a) {
 }
 
 /*************************************************
-* Name:        poly_pointwise_montgomery
+* Name:        poly_pointwise_montgomery_c
 *
 * Description: Pointwise multiplication of polynomials in NTT domain
 *              representation and multiplication of resulting polynomial
@@ -155,7 +155,7 @@ void poly_invntt_tomont(poly *a) {
 *              - const poly *a: pointer to first input polynomial
 *              - const poly *b: pointer to second input polynomial
 **************************************************/
-void poly_pointwise_montgomery(poly *c, const poly *a, const poly *b) {
+void poly_pointwise_montgomery_c(poly *c, const poly *a, const poly *b) {
   unsigned int i;
   DBENCH_START();
 
@@ -269,27 +269,22 @@ void poly_use_hint(poly *b, const poly *a, const poly *h) {
 int poly_chknorm(const poly *a, int32_t B) {
   unsigned int i;
   int32_t t;
+  uint32_t fail = 0;
   DBENCH_START();
 
   if(B > (Q-1)/8)
     return 1;
 
-  /* It is ok to leak which coefficient violates the bound since
-     the probability for each coefficient is independent of secret
-     data but we must not leak the sign of the centralized representative. */
+  /* Constant-time norm check across all coefficients without early return. */
   for(i = 0; i < N; ++i) {
     /* Absolute value */
     t = a->coeffs[i] >> 31;
     t = a->coeffs[i] - (t & 2*a->coeffs[i]);
-
-    if(t >= B) {
-      DBENCH_STOP(*tsample);
-      return 1;
-    }
+    fail |= (uint32_t)(B - 1 - t) >> 31;
   }
 
   DBENCH_STOP(*tsample);
-  return 0;
+  return (int)fail;
 }
 
 /*************************************************
@@ -341,29 +336,19 @@ static unsigned int rej_uniform(int32_t *a,
 *              - const uint8_t seed[]: byte array with seed of length SEEDBYTES
 *              - uint16_t nonce: 2-byte nonce
 **************************************************/
-#define POLY_UNIFORM_NBLOCKS ((768 + STREAM128_BLOCKBYTES - 1)/STREAM128_BLOCKBYTES)
 void poly_uniform(poly *a,
                   const uint8_t seed[SEEDBYTES],
                   uint16_t nonce)
 {
-  unsigned int i, ctr, off;
-  unsigned int buflen = POLY_UNIFORM_NBLOCKS*STREAM128_BLOCKBYTES;
-  uint8_t buf[POLY_UNIFORM_NBLOCKS*STREAM128_BLOCKBYTES + 2];
+  unsigned int ctr = 0;
   stream128_state state;
+  uint8_t buf[SHAKE128_RATE];
 
   stream128_init(&state, seed, nonce);
-  stream128_squeezeblocks(buf, POLY_UNIFORM_NBLOCKS, &state);
-
-  ctr = rej_uniform(a->coeffs, N, buf, buflen);
-
   while(ctr < N) {
-    off = buflen % 3;
-    for(i = 0; i < off; ++i)
-      buf[i] = buf[buflen - off + i];
-
-    stream128_squeezeblocks(buf + off, 1, &state);
-    buflen = STREAM128_BLOCKBYTES + off;
-    ctr += rej_uniform(a->coeffs + ctr, N - ctr, buf, buflen);
+    KeccakF1600_StatePermute_ir(state.s);
+    keccak_squeeze_lanes_ir(buf, state.s, SHAKE128_RATE / 8);
+    ctr += rej_uniform(a->coeffs + ctr, N - ctr, buf, SHAKE128_RATE);
   }
 }
 
@@ -427,33 +412,17 @@ static unsigned int rej_eta(int32_t *a,
 *              - const uint8_t seed[]: byte array with seed of length CRHBYTES
 *              - uint16_t nonce: 2-byte nonce
 **************************************************/
-#if ETA == 2
-#define POLY_UNIFORM_ETA_NBLOCKS ((136 + STREAM256_BLOCKBYTES - 1)/STREAM256_BLOCKBYTES)
-#elif ETA == 4
-#define POLY_UNIFORM_ETA_NBLOCKS ((227 + STREAM256_BLOCKBYTES - 1)/STREAM256_BLOCKBYTES)
-#endif
 void poly_uniform_eta(poly *a,
                       const uint8_t seed[CRHBYTES],
                       uint16_t nonce)
 {
-  unsigned int ctr;
-  unsigned int buflen = POLY_UNIFORM_ETA_NBLOCKS*STREAM256_BLOCKBYTES;
-  uint8_t buf[POLY_UNIFORM_ETA_NBLOCKS*STREAM256_BLOCKBYTES];
   stream256_state state;
 
-  stream256_init(&state, seed, nonce);
-  stream256_squeezeblocks(buf, POLY_UNIFORM_ETA_NBLOCKS, &state);
-
-  ctr = rej_eta(a->coeffs, N, buf, buflen);
-
-  while(ctr < N) {
-    stream256_squeezeblocks(buf, 1, &state);
-    ctr += rej_eta(a->coeffs + ctr, N - ctr, buf, STREAM256_BLOCKBYTES);
-  }
+  poly_uniform_eta_stream(a, seed, nonce, &state);
 }
 
 /*************************************************
-* Name:        poly_uniform_gamma1m1
+* Name:        poly_uniform_gamma1
 *
 * Description: Sample polynomial with uniformly random coefficients
 *              in [-(GAMMA1 - 1), GAMMA1] by unpacking output stream
@@ -463,61 +432,29 @@ void poly_uniform_eta(poly *a,
 *              - const uint8_t seed[]: byte array with seed of length CRHBYTES
 *              - uint16_t nonce: 16-bit nonce
 **************************************************/
-#define POLY_UNIFORM_GAMMA1_NBLOCKS ((POLYZ_PACKEDBYTES + STREAM256_BLOCKBYTES - 1)/STREAM256_BLOCKBYTES)
 void poly_uniform_gamma1(poly *a,
                          const uint8_t seed[CRHBYTES],
                          uint16_t nonce)
 {
-  uint8_t buf[POLY_UNIFORM_GAMMA1_NBLOCKS*STREAM256_BLOCKBYTES];
   stream256_state state;
 
-  stream256_init(&state, seed, nonce);
-  stream256_squeezeblocks(buf, POLY_UNIFORM_GAMMA1_NBLOCKS, &state);
-  polyz_unpack(a, buf);
+  poly_uniform_gamma1_stream(a, seed, nonce, &state);
 }
 
 /*************************************************
-* Name:        challenge
+* Name:        poly_challenge
 *
 * Description: Implementation of H. Samples polynomial with TAU nonzero
 *              coefficients in {-1,1} using the output stream of
 *              SHAKE256(seed).
 *
 * Arguments:   - poly *c: pointer to output polynomial
-*              - const uint8_t mu[]: byte array containing seed of length CTILDEBYTES
+*              - const uint8_t seed[]: byte array containing seed of length CTILDEBYTES
 **************************************************/
 void poly_challenge(poly *c, const uint8_t seed[CTILDEBYTES]) {
-  unsigned int i, b, pos;
-  uint64_t signs;
-  uint8_t buf[SHAKE256_RATE];
   keccak_state state;
 
-  shake256_init(&state);
-  shake256_absorb(&state, seed, CTILDEBYTES);
-  shake256_finalize(&state);
-  shake256_squeezeblocks(buf, 1, &state);
-
-  signs = 0;
-  for(i = 0; i < 8; ++i)
-    signs |= (uint64_t)buf[i] << 8*i;
-  pos = 8;
-
-  for(i = 0; i < N; ++i)
-    c->coeffs[i] = 0;
-  for(i = N-TAU; i < N; ++i) {
-    do {
-      if(pos >= SHAKE256_RATE) {
-        shake256_squeezeblocks(buf, 1, &state);
-        pos = 0;
-      }
-
-      b = buf[pos++];
-    } while(b > i);
-
-    c->coeffs[i] = c->coeffs[b];
-    c->coeffs[b] = 1 - 2*(signs & 1);
-    signs >>= 1;
-  }
+  poly_challenge_stream(c, seed, &state);
 }
 
 /*************************************************
@@ -904,4 +841,512 @@ void polyw1_pack(uint8_t *r, const poly *a) {
 #endif
 
   DBENCH_STOP(*tpack);
+}
+
+#if GAMMA1 == (1 << 17)
+static inline void pack_z_quad(uint8_t *r,
+                               int32_t c0, int32_t c1,
+                               int32_t c2, int32_t c3)
+{
+  uint32_t u0 = (uint32_t)(GAMMA1 - c0) & 0x3FFFFU;
+  uint32_t u1 = (uint32_t)(GAMMA1 - c1) & 0x3FFFFU;
+  uint32_t u2 = (uint32_t)(GAMMA1 - c2) & 0x3FFFFU;
+  uint32_t u3 = (uint32_t)(GAMMA1 - c3) & 0x3FFFFU;
+
+  r[0] = (uint8_t)u0;
+  r[1] = (uint8_t)(u0 >> 8);
+  r[2] = (uint8_t)((u0 >> 16) | (u1 << 2));
+  r[3] = (uint8_t)(u1 >> 6);
+  r[4] = (uint8_t)((u1 >> 14) | (u2 << 4));
+  r[5] = (uint8_t)(u2 >> 4);
+  r[6] = (uint8_t)((u2 >> 12) | (u3 << 6));
+  r[7] = (uint8_t)(u3 >> 2);
+  r[8] = (uint8_t)(u3 >> 10);
+}
+
+static inline void unpack_z_quad(const uint8_t *a,
+                                 int32_t *c0, int32_t *c1,
+                                 int32_t *c2, int32_t *c3)
+{
+  uint32_t u0 = (a[0] | ((uint32_t)a[1] << 8) | ((uint32_t)a[2] << 16)) & 0x3FFFFU;
+  uint32_t u1 = ((a[2] >> 2) | ((uint32_t)a[3] << 6) | ((uint32_t)a[4] << 14)) & 0x3FFFFU;
+  uint32_t u2 = ((a[4] >> 4) | ((uint32_t)a[5] << 4) | ((uint32_t)a[6] << 12)) & 0x3FFFFU;
+  uint32_t u3 = ((a[6] >> 6) | ((uint32_t)a[7] << 2) | ((uint32_t)a[8] << 10)) & 0x3FFFFU;
+
+  *c0 = (int32_t)GAMMA1 - (int32_t)u0;
+  *c1 = (int32_t)GAMMA1 - (int32_t)u1;
+  *c2 = (int32_t)GAMMA1 - (int32_t)u2;
+  *c3 = (int32_t)GAMMA1 - (int32_t)u3;
+}
+#elif GAMMA1 == (1 << 19)
+static inline void pack_z_pair(uint8_t *r, int32_t c0, int32_t c1)
+{
+  uint32_t u0 = (uint32_t)(GAMMA1 - c0) & 0xFFFFFU;
+  uint32_t u1 = (uint32_t)(GAMMA1 - c1) & 0xFFFFFU;
+
+  r[0] = (uint8_t)u0;
+  r[1] = (uint8_t)(u0 >> 8);
+  r[2] = (uint8_t)((u0 >> 16) | (u1 << 4));
+  r[3] = (uint8_t)(u1 >> 4);
+  r[4] = (uint8_t)(u1 >> 12);
+}
+
+static inline void unpack_z_pair(const uint8_t *a, int32_t *c0, int32_t *c1)
+{
+  uint32_t u0 = (a[0] | ((uint32_t)a[1] << 8) | ((uint32_t)a[2] << 16)) & 0xFFFFFU;
+  uint32_t u1 = ((a[2] >> 4) | ((uint32_t)a[3] << 4) | ((uint32_t)a[4] << 12));
+
+  *c0 = (int32_t)GAMMA1 - (int32_t)u0;
+  *c1 = (int32_t)GAMMA1 - (int32_t)u1;
+}
+#endif
+
+/*************************************************
+* Name:        polyz_unpack_add
+*
+* Description: Unpack polynomial z/y in [-(GAMMA1 - 1), GAMMA1] and add
+*              in-place into r without allocating a second polynomial buffer.
+**************************************************/
+void polyz_unpack_add(poly *r, const uint8_t *a)
+{
+  unsigned int i;
+#if GAMMA1 == (1 << 17)
+  int32_t c0, c1, c2, c3;
+  for(i = 0; i < N/4; ++i) {
+    unpack_z_quad(&a[9*i], &c0, &c1, &c2, &c3);
+    r->coeffs[4*i+0] += c0;
+    r->coeffs[4*i+1] += c1;
+    r->coeffs[4*i+2] += c2;
+    r->coeffs[4*i+3] += c3;
+  }
+#elif GAMMA1 == (1 << 19)
+  int32_t c0, c1;
+  for(i = 0; i < N/2; ++i) {
+    unpack_z_pair(&a[5*i], &c0, &c1);
+    r->coeffs[2*i+0] += c0;
+    r->coeffs[2*i+1] += c1;
+  }
+#endif
+}
+
+/* ASM fused public matrix A rejection-sampler + Montgomery MAC (poly_asm.S) */
+extern unsigned int rej_uniform_set_block_fast_asm(int32_t *acc, const int32_t *v,
+                                                   const uint32_t *buf42);
+extern unsigned int rej_uniform_acc_block_fast_asm(int32_t *acc, const int32_t *v,
+                                                   const uint32_t *buf42);
+extern unsigned int rej_uniform_set_block_tail_asm(int32_t *acc, const int32_t *v,
+                                                   const uint32_t *buf42, unsigned int rem);
+extern unsigned int rej_uniform_acc_block_tail_asm(int32_t *acc, const int32_t *v,
+                                                   const uint32_t *buf42, unsigned int rem);
+extern void poly_sub_sparse_mul_asm(int32_t *acc, const int32_t *t1,
+                                    const uint8_t *pos_arr, const uint32_t neg_words[2]);
+
+/*************************************************
+* Name:        poly_uniform_pointwise_acc_montgomery
+*
+* Description: Stream matrix entry A[i][j] from SHAKE128(rho|nonce) in
+*              persistent bit-interleaved IR and fuse 3-word->4-coeff rejection
+*              sampling with Montgomery multiply-accumulate in ASM.
+*              First 4 blocks (max 4*56 = 224 < 256) skip the bound check.
+**************************************************/
+void poly_uniform_pointwise_acc_montgomery(poly *acc,
+                                           const poly *v,
+                                           const uint8_t rho[SEEDBYTES],
+                                           uint16_t nonce,
+                                           keccak_state *st,
+                                           uint32_t buf42[SHAKE128_RATE / 4],
+                                           int init)
+{
+  unsigned int ctr = 0;
+  unsigned int blk;
+
+  stream128_init(st, rho, nonce);
+  for(blk = 0; blk < 4; ++blk) {
+    KeccakF1600_StatePermute_ir(st->s);
+    keccak_squeeze_lanes_ir((uint8_t *)buf42, st->s, SHAKE128_RATE / 8);
+    if(init)
+      ctr += rej_uniform_set_block_fast_asm(acc->coeffs + ctr, v->coeffs + ctr, buf42);
+    else
+      ctr += rej_uniform_acc_block_fast_asm(acc->coeffs + ctr, v->coeffs + ctr, buf42);
+  }
+  while(ctr < N) {
+    KeccakF1600_StatePermute_ir(st->s);
+    keccak_squeeze_lanes_ir((uint8_t *)buf42, st->s, SHAKE128_RATE / 8);
+    if(init)
+      ctr += rej_uniform_set_block_tail_asm(acc->coeffs + ctr, v->coeffs + ctr, buf42, N - ctr);
+    else
+      ctr += rej_uniform_acc_block_tail_asm(acc->coeffs + ctr, v->coeffs + ctr, buf42, N - ctr);
+  }
+}
+
+/*************************************************
+* Name:        poly_uniform_eta_stream
+*
+* Description: Streaming poly_uniform_eta using persistent IR sponge.
+**************************************************/
+void poly_uniform_eta_stream(poly *a,
+                             const uint8_t seed[CRHBYTES],
+                             uint16_t nonce,
+                             keccak_state *st)
+{
+  unsigned int ctr = 0;
+  uint8_t buf[SHAKE256_RATE];
+
+  stream256_init(st, seed, nonce);
+  while(ctr < N) {
+    KeccakF1600_StatePermute_ir(st->s);
+    keccak_squeeze_lanes_ir(buf, st->s, SHAKE256_RATE / 8);
+    ctr += rej_eta(a->coeffs + ctr, N - ctr, buf, SHAKE256_RATE);
+  }
+}
+
+static void poly_uniform_gamma1_common(poly *a,
+                                       const uint8_t seed[CRHBYTES],
+                                       uint16_t nonce,
+                                       keccak_state *st,
+                                       int add)
+{
+  uint8_t sbytes[SHAKE256_RATE];
+  unsigned int pos = SHAKE256_RATE;
+  unsigned int i, k;
+#if GAMMA1 == (1 << 17)
+  const unsigned int step = 9;
+  const unsigned int niter = N / 4;
+  uint8_t tmp[9];
+  int32_t c0, c1, c2, c3;
+#elif GAMMA1 == (1 << 19)
+  const unsigned int step = 5;
+  const unsigned int niter = N / 2;
+  uint8_t tmp[5];
+  int32_t c0, c1;
+#endif
+  const uint8_t *p;
+
+  stream256_init(st, seed, nonce);
+  for(i = 0; i < niter; ++i) {
+    if(pos + step <= SHAKE256_RATE) {
+      p = sbytes + pos;
+      pos += step;
+    } else {
+      for(k = 0; k < step; ++k) {
+        if(pos >= SHAKE256_RATE) {
+          KeccakF1600_StatePermute_ir(st->s);
+          keccak_squeeze_lanes_ir(sbytes, st->s, SHAKE256_RATE / 8);
+          pos = 0;
+        }
+        tmp[k] = sbytes[pos++];
+      }
+      p = tmp;
+    }
+
+#if GAMMA1 == (1 << 17)
+    unpack_z_quad(p, &c0, &c1, &c2, &c3);
+    if(add) {
+      a->coeffs[4*i+0] += c0;
+      a->coeffs[4*i+1] += c1;
+      a->coeffs[4*i+2] += c2;
+      a->coeffs[4*i+3] += c3;
+    } else {
+      a->coeffs[4*i+0] = c0;
+      a->coeffs[4*i+1] = c1;
+      a->coeffs[4*i+2] = c2;
+      a->coeffs[4*i+3] = c3;
+    }
+#elif GAMMA1 == (1 << 19)
+    unpack_z_pair(p, &c0, &c1);
+    if(add) {
+      a->coeffs[2*i+0] += c0;
+      a->coeffs[2*i+1] += c1;
+    } else {
+      a->coeffs[2*i+0] = c0;
+      a->coeffs[2*i+1] = c1;
+    }
+#endif
+  }
+}
+
+void poly_uniform_gamma1_stream(poly *a,
+                                const uint8_t seed[CRHBYTES],
+                                uint16_t nonce,
+                                keccak_state *st)
+{
+  poly_uniform_gamma1_common(a, seed, nonce, st, 0);
+}
+
+void poly_uniform_gamma1_add_stream(poly *a,
+                                    const uint8_t seed[CRHBYTES],
+                                    uint16_t nonce,
+                                    keccak_state *st)
+{
+  poly_uniform_gamma1_common(a, seed, nonce, st, 1);
+}
+
+void poly_challenge_stream(poly *c,
+                           const uint8_t seed[CTILDEBYTES],
+                           keccak_state *st)
+{
+  unsigned int i, b, pos;
+  uint64_t signs;
+  uint8_t buf[SHAKE256_RATE];
+
+  shake256_init(st);
+  shake256_absorb(st, seed, CTILDEBYTES);
+  shake256_finalize(st);
+  KeccakF1600_StatePermute_ir(st->s);
+  keccak_squeeze_lanes_ir(buf, st->s, SHAKE256_RATE / 8);
+
+  signs = 0;
+  for(i = 0; i < 8; ++i)
+    signs |= (uint64_t)buf[i] << 8*i;
+  pos = 8;
+
+  for(i = 0; i < N; ++i)
+    c->coeffs[i] = 0;
+  for(i = N - TAU; i < N; ++i) {
+    do {
+      if(pos >= SHAKE256_RATE) {
+        KeccakF1600_StatePermute_ir(st->s);
+        keccak_squeeze_lanes_ir(buf, st->s, SHAKE256_RATE / 8);
+        pos = 0;
+      }
+      b = buf[pos++];
+    } while(b > i);
+
+    c->coeffs[i] = c->coeffs[b];
+    c->coeffs[b] = 1 - 2*(int32_t)(signs & 1U);
+    signs >>= 1;
+  }
+}
+
+void poly_challenge_compact(uint8_t pos_arr[TAU],
+                            uint64_t *neg_mask,
+                            const uint8_t seed[CTILDEBYTES],
+                            keccak_state *st,
+                            poly *scratch)
+{
+  unsigned int i, cnt = 0;
+  uint64_t mask = 0;
+
+  poly_challenge_stream(scratch, seed, st);
+  for(i = 0; i < N; ++i) {
+    if(scratch->coeffs[i] != 0) {
+      if(scratch->coeffs[i] < 0)
+        mask |= (1ULL << cnt);
+      pos_arr[cnt++] = (uint8_t)i;
+    }
+  }
+  *neg_mask = mask;
+}
+
+void poly_sub_sparse_mul(poly *acc,
+                         const poly *t1_shifted,
+                         const uint8_t pos_arr[TAU],
+                         uint64_t neg_mask)
+{
+  uint32_t neg_words[2];
+  neg_words[0] = (uint32_t)neg_mask;
+  neg_words[1] = (uint32_t)(neg_mask >> 32);
+  poly_sub_sparse_mul_asm(acc->coeffs, t1_shifted->coeffs, pos_arr, neg_words);
+}
+
+void poly_decompose_pack_w1(uint8_t w1_row[POLYW1_PACKEDBYTES], const poly *w)
+{
+  unsigned int i;
+  int32_t tmp0;
+
+#if GAMMA2 == (Q-1)/88
+  int32_t h0, h1, h2, h3;
+  for(i = 0; i < N/4; ++i) {
+    h0 = decompose(&tmp0, w->coeffs[4*i+0]);
+    h1 = decompose(&tmp0, w->coeffs[4*i+1]);
+    h2 = decompose(&tmp0, w->coeffs[4*i+2]);
+    h3 = decompose(&tmp0, w->coeffs[4*i+3]);
+    w1_row[3*i+0] = (uint8_t)(h0 | (h1 << 6));
+    w1_row[3*i+1] = (uint8_t)((h1 >> 2) | (h2 << 4));
+    w1_row[3*i+2] = (uint8_t)((h2 >> 4) | (h3 << 2));
+  }
+#elif GAMMA2 == (Q-1)/32
+  int32_t h0, h1;
+  for(i = 0; i < N/2; ++i) {
+    h0 = decompose(&tmp0, w->coeffs[2*i+0]);
+    h1 = decompose(&tmp0, w->coeffs[2*i+1]);
+    w1_row[i] = (uint8_t)(h0 | (h1 << 4));
+  }
+#endif
+}
+
+#if GAMMA2 == (Q-1)/32
+static inline void pack_w0_oct(uint8_t r[19], const int32_t c[8])
+{
+  uint32_t u0 = (uint32_t)(GAMMA2 - c[0]) & 0x7FFFFU;
+  uint32_t u1 = (uint32_t)(GAMMA2 - c[1]) & 0x7FFFFU;
+  uint32_t u2 = (uint32_t)(GAMMA2 - c[2]) & 0x7FFFFU;
+  uint32_t u3 = (uint32_t)(GAMMA2 - c[3]) & 0x7FFFFU;
+  uint32_t u4 = (uint32_t)(GAMMA2 - c[4]) & 0x7FFFFU;
+  uint32_t u5 = (uint32_t)(GAMMA2 - c[5]) & 0x7FFFFU;
+  uint32_t u6 = (uint32_t)(GAMMA2 - c[6]) & 0x7FFFFU;
+  uint32_t u7 = (uint32_t)(GAMMA2 - c[7]) & 0x7FFFFU;
+
+  r[0]  = (uint8_t)u0;
+  r[1]  = (uint8_t)(u0 >> 8);
+  r[2]  = (uint8_t)((u0 >> 16) | (u1 << 3));
+  r[3]  = (uint8_t)(u1 >> 5);
+  r[4]  = (uint8_t)((u1 >> 13) | (u2 << 6));
+  r[5]  = (uint8_t)(u2 >> 2);
+  r[6]  = (uint8_t)(u2 >> 10);
+  r[7]  = (uint8_t)((u2 >> 18) | (u3 << 1));
+  r[8]  = (uint8_t)(u3 >> 7);
+  r[9]  = (uint8_t)((u3 >> 15) | (u4 << 4));
+  r[10] = (uint8_t)(u4 >> 4);
+  r[11] = (uint8_t)((u4 >> 12) | (u5 << 7));
+  r[12] = (uint8_t)(u5 >> 1);
+  r[13] = (uint8_t)(u5 >> 9);
+  r[14] = (uint8_t)((u5 >> 17) | (u6 << 2));
+  r[15] = (uint8_t)(u6 >> 6);
+  r[16] = (uint8_t)((u6 >> 14) | (u7 << 5));
+  r[17] = (uint8_t)(u7 >> 3);
+  r[18] = (uint8_t)(u7 >> 11);
+}
+
+static inline void unpack_w0_oct(int32_t c[8], const uint8_t a[19])
+{
+  uint32_t u0 = (a[0] | ((uint32_t)a[1] << 8) | ((uint32_t)a[2] << 16)) & 0x7FFFFU;
+  uint32_t u1 = ((a[2] >> 3) | ((uint32_t)a[3] << 5) | ((uint32_t)a[4] << 13)) & 0x7FFFFU;
+  uint32_t u2 = ((a[4] >> 6) | ((uint32_t)a[5] << 2) | ((uint32_t)a[6] << 10) | ((uint32_t)a[7] << 18)) & 0x7FFFFU;
+  uint32_t u3 = ((a[7] >> 1) | ((uint32_t)a[8] << 7) | ((uint32_t)a[9] << 15)) & 0x7FFFFU;
+  uint32_t u4 = ((a[9] >> 4) | ((uint32_t)a[10] << 4) | ((uint32_t)a[11] << 12)) & 0x7FFFFU;
+  uint32_t u5 = ((a[11] >> 7) | ((uint32_t)a[12] << 1) | ((uint32_t)a[13] << 9) | ((uint32_t)a[14] << 17)) & 0x7FFFFU;
+  uint32_t u6 = ((a[14] >> 2) | ((uint32_t)a[15] << 6) | ((uint32_t)a[16] << 14)) & 0x7FFFFU;
+  uint32_t u7 = ((a[16] >> 5) | ((uint32_t)a[17] << 3) | ((uint32_t)a[18] << 11)) & 0x7FFFFU;
+
+  c[0] = (int32_t)GAMMA2 - (int32_t)u0;
+  c[1] = (int32_t)GAMMA2 - (int32_t)u1;
+  c[2] = (int32_t)GAMMA2 - (int32_t)u2;
+  c[3] = (int32_t)GAMMA2 - (int32_t)u3;
+  c[4] = (int32_t)GAMMA2 - (int32_t)u4;
+  c[5] = (int32_t)GAMMA2 - (int32_t)u5;
+  c[6] = (int32_t)GAMMA2 - (int32_t)u6;
+  c[7] = (int32_t)GAMMA2 - (int32_t)u7;
+}
+#endif
+
+void poly_decompose_pack_w0_w1(uint8_t w0_packed[POLYW0_PACKEDBYTES],
+                               uint8_t w1_row[POLYW1_PACKEDBYTES],
+                               const poly *w)
+{
+  unsigned int i;
+
+#if GAMMA2 == (Q-1)/88
+  int32_t l0, l1, l2, l3;
+  int32_t h0, h1, h2, h3;
+  for(i = 0; i < N/4; ++i) {
+    h0 = decompose(&l0, w->coeffs[4*i+0]);
+    h1 = decompose(&l1, w->coeffs[4*i+1]);
+    h2 = decompose(&l2, w->coeffs[4*i+2]);
+    h3 = decompose(&l3, w->coeffs[4*i+3]);
+    w1_row[3*i+0] = (uint8_t)(h0 | (h1 << 6));
+    w1_row[3*i+1] = (uint8_t)((h1 >> 2) | (h2 << 4));
+    w1_row[3*i+2] = (uint8_t)((h2 >> 4) | (h3 << 2));
+    pack_z_quad(&w0_packed[9*i], l0, l1, l2, l3);
+  }
+#elif GAMMA2 == (Q-1)/32
+  int32_t l[8];
+  int32_t h0, h1;
+  unsigned int k;
+  for(i = 0; i < N/8; ++i) {
+    for(k = 0; k < 4; ++k) {
+      h0 = decompose(&l[2*k+0], w->coeffs[8*i+2*k+0]);
+      h1 = decompose(&l[2*k+1], w->coeffs[8*i+2*k+1]);
+      w1_row[4*i+k] = (uint8_t)(h0 | (h1 << 4));
+    }
+    pack_w0_oct(&w0_packed[19*i], l);
+  }
+#endif
+}
+
+static inline uint32_t chknorm_coeff(int32_t r, int32_t bound)
+{
+  int32_t abs_r = r >> 31;
+  abs_r = r - (abs_r & (2 * r));
+  return (uint32_t)(bound - 1 - abs_r) >> 31;
+}
+
+int poly_w0_sub_reduce_chknorm_repack(uint8_t w0_packed[POLYW0_PACKEDBYTES],
+                                      const poly *cs2,
+                                      int32_t bound)
+{
+  unsigned int i;
+  uint32_t fail = 0;
+
+#if GAMMA2 == (Q-1)/88
+  int32_t c0, c1, c2, c3;
+  for(i = 0; i < N/4; ++i) {
+    unpack_z_quad(&w0_packed[9*i], &c0, &c1, &c2, &c3);
+    c0 = reduce32(c0 - cs2->coeffs[4*i+0]);
+    c1 = reduce32(c1 - cs2->coeffs[4*i+1]);
+    c2 = reduce32(c2 - cs2->coeffs[4*i+2]);
+    c3 = reduce32(c3 - cs2->coeffs[4*i+3]);
+    fail |= chknorm_coeff(c0, bound);
+    fail |= chknorm_coeff(c1, bound);
+    fail |= chknorm_coeff(c2, bound);
+    fail |= chknorm_coeff(c3, bound);
+    pack_z_quad(&w0_packed[9*i], c0, c1, c2, c3);
+  }
+#elif GAMMA2 == (Q-1)/32
+  int32_t c[8];
+  unsigned int k;
+  for(i = 0; i < N/8; ++i) {
+    unpack_w0_oct(c, &w0_packed[19*i]);
+    for(k = 0; k < 8; ++k) {
+      c[k] = reduce32(c[k] - cs2->coeffs[8*i+k]);
+      fail |= chknorm_coeff(c[k], bound);
+    }
+    pack_w0_oct(&w0_packed[19*i], c);
+  }
+#endif
+  return (int)fail;
+}
+
+unsigned int poly_make_hint_w0_packed(uint8_t h_bits_row[N / 8],
+                                      const uint8_t w0_packed[POLYW0_PACKEDBYTES],
+                                      const uint8_t w1_row[POLYW1_PACKEDBYTES],
+                                      const poly *ct0)
+{
+  unsigned int i, s = 0;
+
+#if GAMMA2 == (Q-1)/88
+  int32_t r0, r1, r2, r3;
+  int32_t h0, h1, h2, h3;
+  unsigned int b0, b1, b2, b3;
+  for(i = 0; i < N/4; ++i) {
+    unpack_z_quad(&w0_packed[9*i], &r0, &r1, &r2, &r3);
+    h0 = w1_row[3*i+0] & 0x3F;
+    h1 = ((w1_row[3*i+0] >> 6) | (w1_row[3*i+1] << 2)) & 0x3F;
+    h2 = ((w1_row[3*i+1] >> 4) | (w1_row[3*i+2] << 4)) & 0x3F;
+    h3 = (w1_row[3*i+2] >> 2) & 0x3F;
+    b0 = make_hint(r0 + ct0->coeffs[4*i+0], h0);
+    b1 = make_hint(r1 + ct0->coeffs[4*i+1], h1);
+    b2 = make_hint(r2 + ct0->coeffs[4*i+2], h2);
+    b3 = make_hint(r3 + ct0->coeffs[4*i+3], h3);
+    h_bits_row[i >> 1] |= (uint8_t)((b0 | (b1 << 1) | (b2 << 2) | (b3 << 3)) << (4 * (i & 1U)));
+    s += b0 + b1 + b2 + b3;
+  }
+#elif GAMMA2 == (Q-1)/32
+  int32_t r[8];
+  unsigned int k, bits, b0, b1;
+  for(i = 0; i < N/8; ++i) {
+    unpack_w0_oct(r, &w0_packed[19*i]);
+    bits = 0;
+    for(k = 0; k < 4; ++k) {
+      int32_t h0 = w1_row[4*i+k] & 0x0F;
+      int32_t h1 = w1_row[4*i+k] >> 4;
+      b0 = make_hint(r[2*k+0] + ct0->coeffs[8*i+2*k+0], h0);
+      b1 = make_hint(r[2*k+1] + ct0->coeffs[8*i+2*k+1], h1);
+      bits |= (b0 << (2*k)) | (b1 << (2*k+1));
+      s += b0 + b1;
+    }
+    h_bits_row[i] = (uint8_t)bits;
+  }
+#endif
+  return s;
 }

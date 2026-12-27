@@ -1,0 +1,97 @@
+�
+=== Test 1: Keypair Generation ===
+
+✓ Keypair generation test vector PASSED
+
+
+=== Test 2: Signature Generation ===
+
+✓ Signature generation test vector PASSED
+
+
+=== Test 3: Valid Signature Verification ===
+
+✓ Valid signature verification test vector PASSED
+
+
+=== Test 4: Invalid Signature Verification ===
+
+✓ Invalid signature verification test vector PASSED (verification failed as expected)
+
+
+=== Test 5: Functional Test ===
+
+✓ Keypair generation successful
+
+✓ Signature generation successful
+
+✓ Signature verification successful
+
+✓ ML-DSA functional test PASSED
+
+
+=== Benchmarks ===
+
+cycles for keypair generation: 
+4026876
+
+cycles for signature generation: 
+5651186
+
+cycles for signature verification: 
+3827981
+
+cycles for poly_ntt: 
+9114
+
+Benchmarks completed!
+
+
+=== Stack Usage Measurements ===
+
+Measuring keypair generation stack usage...
+
+stack usage for keypair generation: 61112 bytes
+Measuring signature generation stack usage...
+
+stack usage for signature generation: 79784 bytes
+Measuring signature verification stack usage...
+
+stack usage for signature verification: 57920 bytes
+Stack measurements completed!
+
+
+=== Test 6: ASM vs C Differential Tests ===
+
+✓ All ASM polynomial functions match C reference (16 trials)
+
+
+=== Benchmarks: ASM vs C Reference ===
+
+cycles for ntt (C ref): 
+32905
+
+cycles for ntt (ASM): 
+9111
+
+cycles for invntt_tomont (C ref): 
+42210
+
+cycles for invntt_tomont (ASM): 
+9600
+
+cycles for poly_pointwise_montgomery (C ref): 
+5190
+
+cycles for poly_pointwise_montgomery (ASM): 
+2640
+
+cycles for poly_reduce (C ref): 
+4158
+
+cycles for poly_reduce (ASM): 
+1666
+
+
+*** ALL GOOD ***
+

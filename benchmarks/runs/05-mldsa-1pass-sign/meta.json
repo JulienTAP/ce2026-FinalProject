@@ -1,0 +1,7 @@
+{
+  "tag": "05-mldsa-1pass-sign",
+  "date": "2026-12-26",
+  "commit": "df301d2",
+  "platform": "stm32",
+  "note": "1-pass sign: 19-bit packed w0_all (3648 B) + w1_all (768 B), single c_hat, zero Phase 3 A*y (7.3 KiB sign stack)"
+}
